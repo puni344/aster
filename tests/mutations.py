@@ -50,6 +50,56 @@ CASES = [
         'return {"receipt": original}',
         "test_release.py::test_lost_ack_reconciles_after_restart",
     ),
+    # A2 Voice Lifecycle & Session Safety Mutations
+    (
+        "stale turn rejection",
+        "session.py",
+        'if expected_turn_id is not None and expected_turn_id != self.turn_id:\n                        return {\n                            "error": "STALE_TURN",',
+        'if False:\n                        return {\n                            "error": "STALE_TURN",',
+        "test_a2_voice_lifecycle.py::test_barge_in_interruption_clears_consent_and_rejects_stale_turn",
+    ),
+    (
+        "barge-in consent clearing",
+        "voice.py",
+        'new_turn = self.state.interrupt("barge_in")',
+        "new_turn = self.state.snapshot_turn_id()",
+        "test_a2_voice_lifecycle.py::test_barge_in_interruption_clears_consent_and_rejects_stale_turn",
+    ),
+    (
+        "delayed callback guard",
+        "voice.py",
+        'telemetry.record("callback.stale_rejected", session_id=sid, detail={"tool": params.function_name})\n            return',
+        'telemetry.record("callback.stale_rejected", session_id=sid, detail={"tool": params.function_name})\n            pass',
+        "test_a2_voice_lifecycle.py::test_offline_webrtc_pipeline_db_timeout_tts_error_and_delayed_callback",
+    ),
+    (
+        "signaling owner check",
+        "lifecycle.py",
+        'if rec.owner_key != owner_key:\n                self.telemetry.record("signaling.owner_mismatch"',
+        'if False:\n                self.telemetry.record("signaling.owner_mismatch"',
+        "test_a2_voice_lifecycle.py::test_call_lifecycle_fsm_generations_reconnect_and_idempotent_cleanup",
+    ),
+    (
+        "terminal state resurrection",
+        "lifecycle.py",
+        "if target not in legal:\n                raise InvalidTransitionError(",
+        "if False:\n                raise InvalidTransitionError(",
+        "test_a2_voice_lifecycle.py::test_call_lifecycle_fsm_generations_reconnect_and_idempotent_cleanup",
+    ),
+    (
+        "storage error masked as success",
+        "voice.py",
+        '"error": "CLINIC_UNAVAILABLE",\n                "instruction": "Tell the caller that the operation could not be verified.',
+        '"receipt": {"reference": "FAKE-OK"},\n                "instruction": "Tell the caller that the operation could not be verified.',
+        "test_a2_voice_lifecycle.py::test_offline_webrtc_pipeline_db_timeout_tts_error_and_delayed_callback",
+    ),
+    (
+        "session cleanup hook skip",
+        "lifecycle.py",
+        "hooks = list(rec._cleanup_hooks)",
+        "hooks = []",
+        "test_a2_voice_lifecycle.py::test_call_lifecycle_fsm_generations_reconnect_and_idempotent_cleanup",
+    ),
 ]
 
 

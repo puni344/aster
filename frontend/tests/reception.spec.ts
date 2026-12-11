@@ -227,3 +227,42 @@ test("closing during setup ignores the late permission result", async ({page}) =
   await page.getByRole("button",{name:"End call",exact:true}).click();
   await expect(page.getByRole("dialog").getByRole("status")).toHaveText("Ended");
 });
+
+test("hangup cleans up session so ended pc_id returns 410 while retry opens a fresh call", async ({
+  page,
+  context,
+  request,
+}) => {
+  await context.grantPermissions(["microphone"]);
+  await page.goto("/");
+  const offerPromise = page.waitForResponse(
+    (res) => res.url().endsWith("/api/offer") && res.request().method() === "POST",
+  );
+  await page.getByRole("button", { name: "Try call", exact: true }).click();
+  const dialog = page.getByRole("dialog");
+  await expect(dialog.getByRole("status")).toContainText("Listening", { timeout: 35000 });
+  const offerJson = await (await offerPromise).json();
+  expect(typeof offerJson.pc_id).toBe("string");
+
+  await request.post("/fixture/final");
+  await expect(dialog.getByText("Fixture final")).toBeVisible();
+
+  await dialog.getByRole("button", { name: "End call" }).click();
+  await expect(dialog.getByRole("status")).toHaveText("Ended", { timeout: 10000 });
+
+  // Wait briefly for server cleanup and confirm stale ended pc_id cannot be resurrected
+  await expect
+    .poll(async () => {
+      const r = await request.post("/api/offer", {
+        data: { type: "offer", sdp: "v=0", pc_id: offerJson.pc_id, restart_pc: true },
+      });
+      return r.status();
+    })
+    .toBe(410);
+
+  // Starting a fresh call yields clean transcripts and reaches Listening
+  await dialog.getByRole("button", { name: "Call again" }).click();
+  await expect(dialog.getByRole("status")).toContainText("Listening", { timeout: 35000 });
+  await expect(dialog.getByText("Fixture final")).toHaveCount(0);
+  await dialog.getByRole("button", { name: "End call" }).click();
+});

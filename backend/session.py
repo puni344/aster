@@ -6,6 +6,8 @@ import unicodedata
 from datetime import datetime
 from uuid import uuid4
 
+from .lifecycle import TurnPhase
+
 WORDS = dict(
     zip(
         [
@@ -158,10 +160,41 @@ class Conversation:
         self.offered = {}
         self.proposal = self.slot_question = self.agreed = None
         self.last_result = {}
+        self.turn_id: int = 0
+        self.turn_phase: TurnPhase = TurnPhase.IDLE
+        self.last_partial: str = ""
+        self.committed_references: list[str] = []
 
     def close(self):
         with self._lock:
             self.closed = True
+
+    def is_closed(self) -> bool:
+        with self._lock:
+            return self.closed
+
+    def snapshot_turn_id(self) -> int:
+        with self._lock:
+            return self.turn_id
+
+    def partial(self, text: str) -> None:
+        with self._lock:
+            if not self.closed:
+                self.last_partial = text
+                self.turn_phase = TurnPhase.PARTIAL_TRANSCRIPT
+
+    def interrupt(self, reason: str = "barge_in") -> int:
+        with self._lock:
+            self.agreed = None
+            self.cancel_ok = False
+            self.challenge = None
+            self.proposal = None
+            self.slot_question = None
+            self.cancel_question = None
+            self.last_partial = ""
+            self.turn_id += 1
+            self.turn_phase = TurnPhase.INTERRUPTED
+            return self.turn_id
 
     def _storage_request_id(self, phone: str, request: str) -> str:
         return f"{self.id}:{len(phone)}:{phone}:{request}"
@@ -176,6 +209,9 @@ class Conversation:
             self._user_locked(text)
 
     def _user_locked(self, text):
+        self.turn_id += 1
+        self.last_partial = ""
+        self.turn_phase = TurnPhase.FINAL_TRANSCRIPT
         reply = clean(text)
         if re.search(r"\bcancel\b", reply):
             self.moving, self.additional = False, False
@@ -297,7 +333,7 @@ class Conversation:
             return {"receipt": current}
         return payload
 
-    def invoke(self, name, arguments, request):
+    def invoke(self, name, arguments, request, *, expected_turn_id: int | None = None):
         fields = {
             "check_doctor_availability": {
                 "doctor",
@@ -326,7 +362,10 @@ class Conversation:
             with self._lock:
                 if self.closed:
                     return {"error": "CALL_ENDED"}
+                if expected_turn_id is not None and expected_turn_id != self.turn_id:
+                    return {"error": "STALE_TURN"}
                 self.agreed = self.proposal = self.slot_question = None
+                self.turn_phase = TurnPhase.TOOL_PROPOSED
                 avail_args = {
                     k: arguments.get(k, "")
                     for k in ("doctor", "specialty", "date", "preferred_time")
@@ -347,6 +386,11 @@ class Conversation:
                 if pending_ev is None:
                     if self.closed:
                         return {"error": "CALL_ENDED"}
+                    if expected_turn_id is not None and expected_turn_id != self.turn_id:
+                        return {
+                            "error": "STALE_TURN",
+                            "instruction": "The caller spoke or interrupted; respond to the newest turn.",
+                        }
                     if not self.phone:
                         return {
                             "error": "PHONE_NOT_CONFIRMED",
@@ -441,6 +485,8 @@ class Conversation:
                     with self._lock:
                         if self.closed:
                             return {"error": "CALL_ENDED"}
+                        if expected_turn_id is not None and expected_turn_id != self.turn_id:
+                            return {"error": "STALE_TURN"}
                         if self.phone != phone_snap or not self.moving:
                             return {
                                 "error": "MOVE_INTENT_REQUIRED",
@@ -494,6 +540,8 @@ class Conversation:
                 with self._lock:
                     if self.closed:
                         return {"error": "CALL_ENDED"}
+                    if expected_turn_id is not None and expected_turn_id != self.turn_id:
+                        return {"error": "STALE_TURN"}
                     if self.phone != phone_snap or self.moving:
                         return {
                             "error": "CONFIRMATION_REQUIRED",
@@ -547,6 +595,9 @@ class Conversation:
                 with self._lock:
                     if name in {"book_appointment", "reschedule_appointment"}:
                         self.additional = False
+                    self.turn_phase = TurnPhase.COMMITTED
+                    if receipt["reference"] not in self.committed_references:
+                        self.committed_references.append(receipt["reference"])
                     self.known_slots[receipt["reference"]] = receipt["slot_id"]
                     if receipt["status"] == "Cancelled":
                         self.offered.pop(receipt["slot_id"], None)

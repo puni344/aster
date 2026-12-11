@@ -3,12 +3,20 @@
 import asyncio
 import os
 import sqlite3
+import time
 from collections import deque
 
 from pipecat.adapters.llm.schemas.function_schema import FunctionSchema
 from pipecat.adapters.llm.schemas.tools_schema import ToolsSchema
 from pipecat.audio.vad.silero import SileroVADAnalyzer
-from pipecat.frames.frames import TranscriptionFrame, TTSSpeakFrame
+from pipecat.frames.frames import (
+    CancelFrame,
+    EndFrame,
+    InterimTranscriptionFrame,
+    InterruptionFrame,
+    TranscriptionFrame,
+    TTSSpeakFrame,
+)
 from pipecat.pipeline.pipeline import Pipeline
 from pipecat.pipeline.worker import PipelineWorker
 from pipecat.processors.aggregators.llm_context import LLMContext
@@ -30,6 +38,7 @@ from pipecat.turns.user_turn_strategies import UserTurnStrategies
 from pipecat.workers.runner import WorkerRunner
 
 from .clinic import clinic_now
+from .lifecycle import CallState, VoiceTelemetry, VoiceTimeouts
 from .session import Conversation
 from .store import StorageUnavailableError
 
@@ -93,16 +102,37 @@ def tool_schema():
 
 
 class SpokenIdentity(FrameProcessor):
-    """Observe committed ElevenLabs output before any model can act on it."""
+    """Observe committed ElevenLabs output and barge-in frames before model actions."""
 
-    def __init__(self, state, identity_changed):
+    def __init__(self, state, identity_changed, *, session=None, telemetry: VoiceTelemetry | None = None):
         super().__init__()
         self.state = state
         self.identity_changed = identity_changed
+        self.session = session
+        self.telemetry = telemetry or VoiceTelemetry()
         self.final_frames = deque(maxlen=128)
 
     async def process_frame(self, frame, direction):
         await super().process_frame(frame, direction)
+        sid = self.session.session_id if self.session is not None else None
+        if isinstance(frame, InterruptionFrame):
+            new_turn = self.state.interrupt("barge_in")
+            if self.session is not None:
+                self.session.touch()
+            self.telemetry.record("turn.interrupted", session_id=sid, turn_id=new_turn)
+            await self.push_frame(frame, direction)
+            return
+        if isinstance(frame, InterimTranscriptionFrame):
+            self.state.partial(frame.text)
+            if self.session is not None:
+                self.session.touch()
+            await self.push_frame(frame, direction)
+            return
+        if isinstance(frame, (CancelFrame, EndFrame)):
+            self.state.close()
+            self.telemetry.record("pipeline.control_stop", session_id=sid, detail={"frame": type(frame).__name__})
+            await self.push_frame(frame, direction)
+            return
         if (
             isinstance(frame, TranscriptionFrame)
             and frame.finalized
@@ -115,10 +145,19 @@ class SpokenIdentity(FrameProcessor):
         ):
             key = (frame.user_id, frame.timestamp, frame.text)
             if not frame.text.strip() or key in self.final_frames:
+                self.telemetry.record("transcript.duplicate_ignored", session_id=sid)
                 return
             self.final_frames.append(key)
             challenge = self.state.challenge
             self.state.user(frame.text)
+            if self.session is not None:
+                self.session.touch()
+            self.telemetry.record(
+                "transcript.committed",
+                session_id=sid,
+                turn_id=self.state.snapshot_turn_id(),
+                detail={"identity_confirmed": bool(self.state.masked)},
+            )
             if os.getenv("ASTER_TRACE_TOOLS") == "1":
                 print(
                     "Committed caller turn; previous challenge:",
@@ -158,7 +197,18 @@ class ReceptionRTVI(RTVIProcessor):
         await self.send_server_message(provider_error(frame))
 
 
-def build_call(peer, clinic, *, principal=None):
+def build_call(
+    peer,
+    clinic,
+    *,
+    principal=None,
+    session=None,
+    telemetry: VoiceTelemetry | None = None,
+    timeouts: VoiceTimeouts | None = None,
+):
+    telemetry = telemetry or VoiceTelemetry()
+    timeouts = timeouts or VoiceTimeouts.from_env()
+    sid = session.session_id if session is not None else None
     state = Conversation(clinic, principal=principal)
     transport = SmallWebRTCTransport(
         peer, TransportParams(audio_in_enabled=True, audio_out_enabled=True)
@@ -193,7 +243,7 @@ def build_call(peer, clinic, *, principal=None):
     async def identity_changed(masked):
         await worker.rtvi.send_server_message({"type": "identity", "masked": masked})
 
-    identity = SpokenIdentity(state, identity_changed)
+    identity = SpokenIdentity(state, identity_changed, session=session, telemetry=telemetry)
     worker = PipelineWorker(
         Pipeline(
             [
@@ -208,23 +258,72 @@ def build_call(peer, clinic, *, principal=None):
             ]
         ),
         rtvi_processor=ReceptionRTVI(),
-        idle_timeout_secs=120,
+        idle_timeout_secs=timeouts.idle_secs,
     )
+    if session is not None:
+        session.add_cleanup(state.close)
+        session.add_cleanup(worker.cancel)
 
     async def invoke(params):
+        if state.is_closed() or (session is not None and session.is_terminal):
+            telemetry.record("callback.stale_rejected", session_id=sid, detail={"tool": params.function_name})
+            return
+        started_mono = time.monotonic()
+        captured_turn_id = state.snapshot_turn_id()
         await worker.rtvi.send_server_message({"type": "tool-start"})
         try:
-            result = await asyncio.to_thread(
-                state.invoke,
-                params.function_name,
-                params.arguments,
-                params.tool_call_id,
+            result = await asyncio.wait_for(
+                asyncio.to_thread(
+                    state.invoke,
+                    params.function_name,
+                    params.arguments,
+                    params.tool_call_id,
+                    expected_turn_id=captured_turn_id,
+                ),
+                timeout=timeouts.db_tool_secs,
             )
+        except asyncio.CancelledError:
+            telemetry.record("tool.await_cancelled", session_id=sid, turn_id=captured_turn_id)
+            raise
+        except TimeoutError:
+            telemetry.record(
+                "tool.timeout",
+                session_id=sid,
+                turn_id=captured_turn_id,
+                duration_ms=(time.monotonic() - started_mono) * 1000.0,
+                detail={"tool": params.function_name},
+            )
+            result = {
+                "error": "CLINIC_UNAVAILABLE",
+                "instruction": "The clinic desk timed out verifying that request. Check the desk before retrying.",
+            }
         except (sqlite3.Error, StorageUnavailableError):
+            telemetry.record(
+                "tool.storage_error",
+                session_id=sid,
+                turn_id=captured_turn_id,
+                duration_ms=(time.monotonic() - started_mono) * 1000.0,
+                detail={"tool": params.function_name},
+            )
             result = {
                 "error": "CLINIC_UNAVAILABLE",
                 "instruction": "Tell the caller that the operation could not be verified. Check the desk before retrying.",
             }
+        elapsed_ms = (time.monotonic() - started_mono) * 1000.0
+        outcome = result.get("error", "ok")
+        telemetry.record(
+            "tool.completed",
+            session_id=sid,
+            turn_id=captured_turn_id,
+            duration_ms=elapsed_ms,
+            outcome=outcome,
+            detail={"tool": params.function_name},
+        )
+        if outcome == "STALE_TURN":
+            telemetry.record("turn.stale_rejected", session_id=sid, turn_id=captured_turn_id)
+        if state.is_closed() or (session is not None and session.is_terminal):
+            telemetry.record("callback.delayed_after_close", session_id=sid, turn_id=captured_turn_id, outcome=outcome)
+            return
         await worker.rtvi.send_server_message(
             {"type": "tool-end", "receipt": result.get("receipt")}
         )
@@ -233,7 +332,7 @@ def build_call(peer, clinic, *, principal=None):
                 "Aster tool:",
                 params.function_name,
                 "result:",
-                result.get("error", "ok"),
+                outcome,
                 "slots:",
                 len(result.get("slots", [])),
                 flush=True,
@@ -246,6 +345,14 @@ def build_call(peer, clinic, *, principal=None):
     @pair.assistant().event_handler("on_assistant_turn_stopped")
     async def assistant_turn(_, message):
         state.assistant(message.content, message.interrupted)
+        if session is not None:
+            session.touch()
+        telemetry.record(
+            "turn.assistant_stopped",
+            session_id=sid,
+            turn_id=state.snapshot_turn_id(),
+            outcome="interrupted" if message.interrupted else "complete",
+        )
         if os.getenv("ASTER_TRACE_TOOLS") == "1":
             print(
                 "Assistant turn; has text:",
@@ -258,7 +365,7 @@ def build_call(peer, clinic, *, principal=None):
                 bool(state.agreed),
                 flush=True,
             )
-        if message.content:
+        if message.content and not state.is_closed():
             await worker.rtvi.send_server_message(
                 {
                     "type": "assistant-final",
@@ -269,6 +376,9 @@ def build_call(peer, clinic, *, principal=None):
 
     @worker.rtvi.event_handler("on_client_ready")
     async def ready(_):
+        if session is not None and session.state in {CallState.CONNECTING, CallState.RECONNECTING}:
+            session.transition(CallState.ACTIVE)
+            telemetry.record("session.active", session_id=sid, state=CallState.ACTIVE)
         await worker.queue_frame(
             TTSSpeakFrame(
                 "Hello, you've reached Aster Clinic's AI receptionist. How can I help you today?"
@@ -277,18 +387,26 @@ def build_call(peer, clinic, *, principal=None):
 
     @transport.event_handler("on_client_disconnected")
     async def disconnected(*_):
-        state.closed = True
+        state.close()
+        telemetry.record("session.disconnected", session_id=sid)
         await worker.cancel()
 
     @worker.event_handler("on_pipeline_error")
     async def error(_, frame):
-        state.closed = True
-        await worker.rtvi.send_server_message(provider_error(frame))
+        state.close()
+        err = provider_error(frame)
+        telemetry.record("provider.error", session_id=sid, outcome=err.get("reason"), detail={"provider": err.get("provider")})
+        if session is not None and not session.is_terminal:
+            session.transition(CallState.FAILED, reason=err.get("provider", "provider_error"))
+        await worker.rtvi.send_server_message(err)
         await worker.cancel()
 
     async def run():
         runner = WorkerRunner(handle_sigint=False)
-        await runner.add_workers(worker)
-        await runner.run()
+        try:
+            await runner.add_workers(worker)
+            await runner.run()
+        finally:
+            state.close()
 
     return run()

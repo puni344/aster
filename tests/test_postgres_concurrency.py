@@ -427,8 +427,13 @@ def test_voice_invoke_catches_storage_unavailable_error(monkeypatch):
         peer = SmallWebRTCConnection(ice_servers=[])
         run = voice.build_call(peer, clinic)
         try:
+            from backend.session import Conversation
             # Find the Conversation bound to the invoke closure
-            state = registered["book_appointment"].__closure__[0].cell_contents
+            state = next(
+                c.cell_contents
+                for c in (registered["book_appointment"].__closure__ or ())
+                if isinstance(c.cell_contents, Conversation)
+            )
             state.user("9876543210")
             state.assistant("Is 9876543210 correct?")
             state.user("yes")

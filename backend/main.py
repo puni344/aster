@@ -3,7 +3,7 @@ import inspect
 import json
 import os
 import sys
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, suppress
 from datetime import date
 from pathlib import Path
 
@@ -16,6 +16,7 @@ from pydantic import BaseModel, Field
 
 from .clinic import clinic_now
 from .factory import create_clinic_from_env
+from .lifecycle import CallState, SessionRegistry, VoiceTelemetry, VoiceTimeouts
 from .store import verify_caller_token
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -51,6 +52,13 @@ def _resolve_caller_principal(request: Request):
 
 @asynccontextmanager
 async def lifespan(app):
+    timeouts = VoiceTimeouts.from_env()
+    app.state.timeouts = timeouts
+    app.state.telemetry = VoiceTelemetry()
+    app.state.registry = SessionRegistry(
+        telemetry=app.state.telemetry,
+        reconnect_grace_secs=timeouts.reconnect_grace_secs,
+    )
     app.state.clinic = create_clinic_from_env()
     app.state.handler = None
     app.state.calls = set()
@@ -58,6 +66,7 @@ async def lifespan(app):
     try:
         yield
     finally:
+        await app.state.registry.cleanup_all()
         if app.state.handler:
             await app.state.handler.close()
         tasks = list(app.state.calls)
@@ -75,6 +84,12 @@ app = FastAPI(title="Aster Reception", lifespan=lifespan)
 async def ready():
     status = await asyncio.to_thread(app.state.clinic.health_check)
     return JSONResponse(status, status_code=200 if status.get("ok") else 503)
+
+
+@app.get("/api/metrics")
+async def metrics(request: Request):
+    _resolve_caller_principal(request)
+    return app.state.telemetry.snapshot(active_calls=app.state.registry.active_count())
 
 
 @app.get("/api/dashboard")
@@ -138,16 +153,27 @@ class Offer(BaseModel):
     type: str = Field(pattern="^offer$")
     pc_id: str | None = None
     restart_pc: bool = False
+    generation: int | None = Field(default=None, ge=1)
 
 
 @app.post("/api/offer")
 async def offer(body: Offer, request: Request):
     principal = _resolve_caller_principal(request)
     owner_key = principal.subject if principal is not None else None
-    if body.pc_id and body.pc_id in app.state.pc_owners:
-        existing_owner = app.state.pc_owners[body.pc_id]
-        if existing_owner != owner_key:
-            raise HTTPException(403, "Signaling session is owned by another caller")
+    if body.pc_id and body.pc_id in app.state.pc_owners and app.state.pc_owners[body.pc_id] != owner_key:
+        raise HTTPException(403, "Signaling session is owned by another caller")
+    tag, _status_code, _ = app.state.registry.validate_offer(
+        pc_id=body.pc_id,
+        owner_key=owner_key,
+        restart_pc=body.restart_pc,
+        expected_generation=body.generation,
+    )
+    if tag == "forbidden":
+        raise HTTPException(403, "Signaling session is owned by another caller")
+    if tag == "stale_generation":
+        raise HTTPException(409, "Stale connection generation rejected")
+    if tag == "expired":
+        raise HTTPException(410, "Session expired or ended; start a new call")
     if missing():
         raise HTTPException(503, "Voice configuration missing: " + ", ".join(missing()))
     from pipecat.transports.smallwebrtc.request_handler import (
@@ -157,13 +183,14 @@ async def offer(body: Offer, request: Request):
 
     from .voice import build_call
 
+    timeouts = getattr(app.state, "timeouts", None) or VoiceTimeouts.from_env()
     if not app.state.handler:
         app.state.handler = SmallWebRTCRequestHandler(ice_servers=[])
 
     params = inspect.signature(build_call).parameters
-    accepts_principal = "principal" in params or any(
-        p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()
-    )
+    var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+    accepts_principal = "principal" in params or var_kw
+    accepts_lifecycle = "session" in params or var_kw
     if principal is not None and not accepts_principal:
         raise RuntimeError("Voice builder does not accept authenticated caller principal")
 
@@ -171,25 +198,56 @@ async def offer(body: Offer, request: Request):
         pc_id = getattr(peer, "pc_id", None)
         if pc_id:
             app.state.pc_owners[pc_id] = owner_key
+        session = app.state.registry.create_session(owner_key=owner_key, pc_id=pc_id)
 
         async def run():
+            terminal = CallState.CLOSED
+            reason = "completed"
             try:
+                kwargs: dict[str, object] = {}
                 if accepts_principal:
-                    await build_call(peer, app.state.clinic, principal=principal)
-                else:
-                    await build_call(peer, app.state.clinic)
+                    kwargs["principal"] = principal
+                if accepts_lifecycle:
+                    kwargs["session"] = session
+                    kwargs["telemetry"] = app.state.telemetry
+                    kwargs["timeouts"] = timeouts
+                await build_call(peer, app.state.clinic, **kwargs)
+            except asyncio.CancelledError:
+                reason = "cancelled"
+                raise
+            except Exception as exc:
+                terminal = CallState.FAILED
+                reason = type(exc).__name__
+                raise
             finally:
                 if pc_id:
                     app.state.pc_owners.pop(pc_id, None)
-                await peer.disconnect()
+                await app.state.registry.cleanup_session(
+                    session.session_id,
+                    terminal_state=terminal if not session.is_terminal else session.state,
+                    reason=reason,
+                )
+                with suppress(asyncio.TimeoutError, OSError, RuntimeError):
+                    await asyncio.wait_for(peer.disconnect(), timeout=timeouts.cleanup_secs)
 
         task = asyncio.create_task(run())
         app.state.calls.add(task)
         task.add_done_callback(app.state.calls.discard)
+        if pc_id:
+            app.state.registry.attach_pc(session.session_id, pc_id, task=task)
+        else:
+            session.task = task
 
-    return await app.state.handler.handle_web_request(
-        SmallWebRTCRequest(**body.model_dump()), start
-    )
+    try:
+        return await asyncio.wait_for(
+            app.state.handler.handle_web_request(
+                SmallWebRTCRequest(**body.model_dump(exclude={"generation"})), start
+            ),
+            timeout=timeouts.setup_secs,
+        )
+    except TimeoutError as exc:
+        app.state.telemetry.record("signaling.offer_timeout")
+        raise HTTPException(504, "Call signaling timed out") from exc
 
 
 class Candidate(BaseModel):
@@ -201,6 +259,7 @@ class Candidate(BaseModel):
 class Candidates(BaseModel):
     pc_id: str
     candidates: list[Candidate] = Field(max_length=128)
+    generation: int | None = Field(default=None, ge=1)
 
 
 @app.patch("/api/offer")
@@ -209,10 +268,20 @@ async def patch(body: Candidates, request: Request):
     owner_key = principal.subject if principal is not None else None
     if not app.state.handler:
         raise HTTPException(404, "Call ended")
-    if body.pc_id in app.state.pc_owners:
-        if app.state.pc_owners[body.pc_id] != owner_key:
-            raise HTTPException(403, "Signaling session is owned by another caller")
-    elif getattr(app.state.clinic, "auth_mode", None) == "enforced":
+    if body.pc_id in app.state.pc_owners and app.state.pc_owners[body.pc_id] != owner_key:
+        raise HTTPException(403, "Signaling session is owned by another caller")
+    tag, _status = app.state.registry.validate_patch(
+        pc_id=body.pc_id,
+        owner_key=owner_key,
+        expected_generation=body.generation,
+    )
+    if tag == "forbidden":
+        raise HTTPException(403, "Signaling session is owned by another caller")
+    if tag == "stale_generation":
+        raise HTTPException(409, "Stale connection generation rejected")
+    if tag == "ended":
+        raise HTTPException(404, "Call ended")
+    if tag == "missing" and body.pc_id not in app.state.pc_owners and getattr(app.state.clinic, "auth_mode", None) == "enforced":
         raise HTTPException(404, "Call ended")
     from pipecat.transports.smallwebrtc.request_handler import (
         IceCandidate,
