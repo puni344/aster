@@ -107,6 +107,7 @@ def run_pg_migrations(conn: psycopg.Connection, migrations_dir: Path = MIGRATION
                 )
                 for r in cur.fetchall()
             }
+            conn.commit()
             disk = {ver: (name, checksum) for ver, name, _, checksum in migrations}
             for ver, (name, checksum) in applied.items():
                 if ver not in disk:
@@ -227,6 +228,7 @@ class PostgresClinicBackend:
                         cur.execute("SELECT MAX(version) AS v FROM schema_migrations")
                         row = cur.fetchone()
                         self._schema_version = int(row["v"] or 0) if row else 0
+                    conn.commit()
                     if expected and self._schema_version < expected[-1][0]:
                         raise StorageUnavailableError("PostgreSQL schema migrations are pending", code="PENDING_MIGRATIONS")
                 with conn.transaction(), conn.cursor() as cur:
@@ -272,24 +274,23 @@ class PostgresClinicBackend:
             return
         day_start = datetime.combine(day, time(0, 0), zone)
         day_end = day_start + timedelta(days=1)
-        with self._connection() as conn:
-            with conn.cursor() as cur:
-                cur.execute(
-                    "SELECT 1 FROM slots WHERE start >= %s AND start < %s LIMIT 1",
-                    (day_start, day_end),
-                )
-                if cur.fetchone():
-                    return
+        with self._connection() as conn, conn.transaction(), conn.cursor() as cur:
+            cur.execute(
+                "SELECT 1 FROM slots WHERE start >= %s AND start < %s LIMIT 1",
+                (day_start, day_end),
+            )
+            if cur.fetchone():
+                return
             rows = []
             for index, (doctor, _, _, _) in enumerate(doctors):
                 for hour in hours:
                     start = datetime.combine(day, time(hour, (index % 3) * 10), zone)
                     rows.append((f"{doctor}-{day}-{hour}", doctor, start))
-            with conn.transaction(), conn.cursor() as cur:
-                cur.executemany(
-                    "INSERT INTO slots(id, doctor, start) VALUES (%s, %s, %s) ON CONFLICT (id) DO NOTHING",
-                    rows,
-                )
+            rows.sort(key=lambda item: item[0])
+            cur.executemany(
+                "INSERT INTO slots(id, doctor, start) VALUES (%s, %s, %s) ON CONFLICT (id) DO NOTHING",
+                rows,
+            )
 
     def fetch_snapshot_rows(self, day, now_iso: str) -> dict[str, Any]:
         now_dt = datetime.fromisoformat(now_iso)

@@ -1,4 +1,5 @@
 import asyncio
+import inspect
 import json
 import os
 import sys
@@ -130,10 +131,20 @@ async def offer(body: Offer, request: Request):
     if not app.state.handler:
         app.state.handler = SmallWebRTCRequestHandler(ice_servers=[])
 
+    params = inspect.signature(build_call).parameters
+    accepts_principal = "principal" in params or any(
+        p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()
+    )
+    if principal is not None and not accepts_principal:
+        raise RuntimeError("Voice builder does not accept authenticated caller principal")
+
     async def start(peer):
         async def run():
             try:
-                await build_call(peer, app.state.clinic, principal=principal)
+                if accepts_principal:
+                    await build_call(peer, app.state.clinic, principal=principal)
+                else:
+                    await build_call(peer, app.state.clinic)
             finally:
                 await peer.disconnect()
 

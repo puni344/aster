@@ -124,7 +124,7 @@ def verify_sqlite_persisted_state(db_path: Any) -> dict[str, Any]:
 
 def verify_postgres_persisted_state(dsn: str) -> dict[str, Any]:
     """Inspect PostgreSQL tables directly over an independent psycopg connection."""
-    with psycopg.connect(dsn, row_factory=dict_row, connect_timeout=5) as conn, conn.cursor() as cur:
+    with psycopg.connect(dsn, row_factory=dict_row, connect_timeout=15) as conn, conn.cursor() as cur:
         cur.execute("SELECT * FROM doctors")
         doctors = cur.fetchall()
         cur.execute("SELECT * FROM slots")
