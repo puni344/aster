@@ -1,13 +1,19 @@
-"""SQLite owns the schedule and its monotonic change journal."""
+"""Clinic scheduling rules, authorization boundary, and persistence delegation."""
+
+from __future__ import annotations
 
 import hashlib
 import json
 import re
-import sqlite3
-from contextlib import closing, contextmanager
+from contextlib import contextmanager
 from datetime import date, datetime, time, timedelta
+from typing import Any
 from uuid import uuid4
 from zoneinfo import ZoneInfo
+
+from .sqlite_backend import VISITS, SqliteClinicBackend, latest_sqlite_receipt
+from .sqlite_backend import mask_visit as public
+from .store import CallerPrincipal, ClinicBackend
 
 ZONE = ZoneInfo("Asia/Kolkata")
 DOCTORS = [
@@ -18,6 +24,8 @@ DOCTORS = [
     ("nisha", "Dr Nisha Iyer", "Orthopedics", 30),
     ("dev", "Dr Dev Malhotra", "ENT", 20),
 ]
+SLOT_HOURS = (9, 10, 11, 14, 15, 16)
+AUTH_MODES = {"phone_confirmation_only", "enforced"}
 
 
 def clinic_now():
@@ -33,116 +41,91 @@ def resolve_day(value):
     return date.fromisoformat(value)
 
 
-VISITS = """SELECT a.reference,a.status,a.phone,s.start,s.id AS slot_id,d.name,d.specialty
-           FROM appointments a JOIN slots s ON a.slot_id=s.id JOIN doctors d ON s.doctor=d.id"""
-
-
-def public(row):
-    result = dict(row)
-    result["phone"] = "•••• " + result["phone"][-4:]
-    return result
-
-
 def latest_receipt(db, reference, phone):
-    row = db.execute(
-        VISITS + " WHERE a.reference=? AND a.phone=?", (reference, phone)
-    ).fetchone()
-    if not row:
-        return None
-    result = public(row)
-    result["revision"] = db.execute(
-        "SELECT coalesce(max(id),0) FROM events WHERE reference=?", (reference,)
-    ).fetchone()[0]
-    return result
+    return latest_sqlite_receipt(db, reference, phone)
 
 
 class Clinic:
-    def __init__(self, path):
-        self.path = path
-        with closing(self.connect()) as db:
-            db.executescript("""
-            PRAGMA journal_mode=WAL;
-            CREATE TABLE IF NOT EXISTS doctors(id TEXT PRIMARY KEY,name TEXT,specialty TEXT,duration INTEGER);
-            CREATE TABLE IF NOT EXISTS slots(id TEXT PRIMARY KEY,doctor TEXT REFERENCES doctors,start TEXT);
-            CREATE TABLE IF NOT EXISTS appointments(reference TEXT PRIMARY KEY,slot_id TEXT REFERENCES slots,
-                phone TEXT NOT NULL,status TEXT CHECK(status IN ('Confirmed','Cancelled')),created TEXT,cancelled TEXT);
-            CREATE UNIQUE INDEX IF NOT EXISTS held_slot ON appointments(slot_id) WHERE status='Confirmed';
-            CREATE TABLE IF NOT EXISTS events(id INTEGER PRIMARY KEY, reference TEXT, status TEXT, created TEXT);
-            CREATE INDEX IF NOT EXISTS events_reference ON events(reference,id);
-            CREATE TABLE IF NOT EXISTS requests(id TEXT PRIMARY KEY, result TEXT NOT NULL);
-            """)
-            db.executemany("INSERT OR IGNORE INTO doctors VALUES(?,?,?,?)", DOCTORS)
-            db.commit()
+    """Domain orchestrator separated from SQLite/PostgreSQL storage mechanics."""
+
+    def __init__(
+        self,
+        path_or_backend: Any = None,
+        *,
+        backend: ClinicBackend | None = None,
+        auth_mode: str = "phone_confirmation_only",
+    ):
+        if auth_mode not in AUTH_MODES:
+            raise ValueError(f"Unsupported auth_mode: {auth_mode}")
+        self.auth_mode = auth_mode
+        if backend is not None:
+            self.backend: ClinicBackend = backend
+            self.path = getattr(backend, "path", None)
+        else:
+            self.path = path_or_backend
+            self.backend = SqliteClinicBackend(path_or_backend, DOCTORS, owner=self)
+        self.backend.init()
+
+    @property
+    def backend_name(self) -> str:
+        return self.backend.backend_name
 
     def connect(self):
-        db = sqlite3.connect(self.path, timeout=5)
-        db.row_factory = sqlite3.Row
-        db.execute("PRAGMA foreign_keys=ON")
-        return db
+        if not hasattr(self.backend, "connect"):
+            raise RuntimeError(f"Backend {self.backend_name} does not expose raw sqlite3 connections")
+        return self.backend.connect()
 
     @contextmanager
     def transaction(self, write=False):
+        if not hasattr(self.backend, "connect"):
+            raise RuntimeError(f"Backend {self.backend_name} does not use sqlite3 transactions")
+        from contextlib import closing
+
         with closing(self.connect()) as db, db:
             db.execute("BEGIN IMMEDIATE" if write else "BEGIN")
             yield db
 
+    def close(self) -> None:
+        self.backend.close()
+
+    def health_check(self) -> dict[str, Any]:
+        return self.backend.health_check()
+
+    def _authorize(
+        self, principal: CallerPrincipal | None, phone: str
+    ) -> tuple[str | None, dict[str, Any] | None]:
+        """Distinguish authenticated caller identity from spoken phone confirmation."""
+        if principal is None:
+            if self.auth_mode == "enforced":
+                return None, {
+                    "error": "UNAUTHORIZED_CALLER",
+                    "instruction": "Caller identity could not be verified. Check with the clinic desk.",
+                }
+            return None, None
+        if not isinstance(principal, CallerPrincipal) or not principal.permits_phone(phone):
+            return None, {
+                "error": "UNAUTHORIZED_CALLER",
+                "instruction": "This phone number is not authorized for the active caller session.",
+            }
+        return principal.subject, None
+
     def seed(self, day):
-        if not clinic_now().date() <= day <= clinic_now().date() + timedelta(days=30):
-            return
-        with self.transaction() as db:
-            if db.execute(
-                "SELECT 1 FROM slots WHERE start LIKE ? LIMIT 1", (f"{day}%",)
-            ).fetchone():
-                return
-        with self.transaction(True) as db:
-            for index, (doctor, _, _, _) in enumerate(DOCTORS):
-                for hour in (9, 10, 11, 14, 15, 16):
-                    start = datetime.combine(day, time(hour, (index % 3) * 10), ZONE)
-                    db.execute(
-                        "INSERT OR IGNORE INTO slots VALUES(?,?,?)",
-                        (f"{doctor}-{day}-{hour}", doctor, start.isoformat()),
-                    )
+        self.backend.ensure_day_slots(day, SLOT_HOURS, ZONE, DOCTORS, clinic_now)
 
     def snapshot(self, day):
         self.seed(day)
         now = clinic_now().isoformat()
-        with self.transaction() as db:
-            doctors = [
-                dict(r) for r in db.execute("SELECT * FROM doctors ORDER BY rowid")
-            ]
-            for doctor in doctors:
-                doctor["slots"] = [
-                    dict(r)
-                    for r in db.execute(
-                        """SELECT s.id,s.start,
-                    CASE WHEN a.reference IS NOT NULL THEN 'Booked' WHEN s.start<=? THEN 'Past' ELSE 'Open' END AS status
-                    FROM slots s LEFT JOIN appointments a ON a.slot_id=s.id AND a.status='Confirmed'
-                    WHERE s.doctor=? AND s.start LIKE ? ORDER BY s.start""",
-                        (now, doctor["id"], f"{day}%"),
-                    )
-                ]
-            visits = [
-                public(r) for r in db.execute(VISITS + " ORDER BY s.start,a.created")
-            ]
-            revision = db.execute("SELECT coalesce(max(id),0) FROM events").fetchone()[
-                0
-            ]
-            return {
-                "date": str(day),
-                "today": str(clinic_now().date()),
-                "doctors": doctors,
-                "appointments": visits,
-                "revision": revision,
-            }
+        rows = self.backend.fetch_snapshot_rows(day, now)
+        return {
+            "date": str(day),
+            "today": str(clinic_now().date()),
+            "doctors": rows["doctors"],
+            "appointments": rows["appointments"],
+            "revision": rows["revision"],
+        }
 
     def changes(self, after):
-        with self.transaction() as db:
-            return [
-                dict(r)
-                for r in db.execute(
-                    "SELECT * FROM events WHERE id>? ORDER BY id LIMIT 100", (after,)
-                )
-            ]
+        return self.backend.changes(after)
 
     def available(self, doctor="", specialty="", date="", preferred_time=""):
         try:
@@ -219,20 +202,19 @@ class Clinic:
             ],
         }
 
-    def receipt(self, reference, phone):
-        with self.transaction() as db:
-            return latest_receipt(db, reference, phone)
+    def receipt(self, reference, phone, *, principal: CallerPrincipal | None = None):
+        owner_principal, denied = self._authorize(principal, phone)
+        if denied:
+            return None
+        return self.backend.receipt(reference, phone, owner_principal=owner_principal)
 
-    def owned(self, phone):
-        with self.transaction() as db:
-            return [
-                public(r)
-                for r in db.execute(
-                    VISITS
-                    + " WHERE a.phone=? AND a.status='Confirmed' AND s.start>? ORDER BY s.start",
-                    (phone, clinic_now().isoformat()),
-                )
-            ]
+    def owned(self, phone, *, principal: CallerPrincipal | None = None):
+        owner_principal, denied = self._authorize(principal, phone)
+        if denied:
+            return []
+        return self.backend.owned(
+            phone, clinic_now().isoformat(), owner_principal=owner_principal
+        )
 
     def mutate(
         self,
@@ -244,114 +226,48 @@ class Clinic:
         reference=None,
         source=None,
         additional=False,
+        principal: CallerPrincipal | None = None,
     ):
-        with self.transaction(True) as db:
-            now = clinic_now().isoformat()
-            previous = db.execute(
-                "SELECT result FROM requests WHERE id=?", (request,)
-            ).fetchone()
-            signature = hashlib.sha256(
-                json.dumps([action, target, phone, reference, source]).encode()
-            ).hexdigest()
-            if previous:
-                saved = json.loads(previous[0])
-                if saved.get("signature") != signature:
-                    return {"error": "REQUEST_CONFLICT"}
-                original = saved["receipt"]
-                current = latest_receipt(db, original["reference"], phone)
-                if not current:
-                    return {"error": "APPOINTMENT_NOT_FOUND"}
-                if current["revision"] != original.get("revision"):
-                    return {"receipt": current}
-                return {"receipt": original}
-            previous_start = None
-            if action in {"book", "move"}:
-                slot = db.execute(
-                    "SELECT * FROM slots WHERE id=? AND start>?", (target, now)
-                ).fetchone()
-                if not slot:
-                    return {"error": "SLOT_UNAVAILABLE"}
-                taken = db.execute(
-                    "SELECT reference,phone FROM appointments WHERE slot_id=? AND status='Confirmed'",
-                    (target,),
-                ).fetchone()
-                if action == "move":
-                    ref = reference
-                    visit = db.execute(
-                        VISITS
-                        + " WHERE a.reference=? AND a.phone=? AND a.status='Confirmed' AND s.start>?",
-                        (ref, phone, now),
-                    ).fetchone()
-                    if not visit:
-                        return {"error": "APPOINTMENT_NOT_FOUND"}
-                    changed = visit["slot_id"] != target
-                    if changed and visit["slot_id"] != source:
-                        return {
-                            "error": "APPOINTMENT_CHANGED",
-                            "instruction": "Look up the current visit and confirm which time to move.",
-                        }
-                    if taken and taken["reference"] != ref:
-                        return {"error": "SLOT_UNAVAILABLE"}
-                    if changed:
-                        previous_start = visit["start"]
-                        db.execute(
-                            "UPDATE appointments SET slot_id=? WHERE reference=?",
-                            (target, ref),
-                        )
-                else:
-                    if taken and taken["phone"] != phone:
-                        return {"error": "SLOT_UNAVAILABLE"}
-                    if not taken and not additional:
-                        existing = db.execute(
-                            VISITS
-                            + " WHERE a.phone=? AND a.status='Confirmed' AND s.doctor=? AND substr(s.start,1,10)=?",
-                            (phone, slot["doctor"], slot["start"][:10]),
-                        ).fetchall()
-                        if existing:
-                            return {
-                                "error": "EXISTING_VISIT",
-                                "choices": [public(v) for v in existing],
-                                "instruction": "If moving the existing visit use reschedule_appointment. For a separate visit ask the caller to say they want an additional appointment.",
-                            }
-                    ref = (
-                        taken["reference"] if taken else "AS-" + uuid4().hex[:8].upper()
-                    )
-                    changed = not taken
-                    if changed:
-                        db.execute(
-                            "INSERT INTO appointments VALUES(?,?,?,'Confirmed',?,NULL)",
-                            (ref, target, phone, now),
-                        )
-            elif action == "cancel":
-                ref = target
-                changed = db.execute(
-                    """UPDATE appointments SET status='Cancelled',cancelled=? WHERE reference=? AND phone=?
-                       AND status='Confirmed' AND (? IS NULL OR slot_id=?) AND slot_id IN (SELECT id FROM slots WHERE start>?)""",
-                    (now, ref, phone, source, source, now),
-                ).rowcount
-                if not changed:
-                    return {"error": "APPOINTMENT_NOT_FOUND"}
-            else:
-                raise ValueError("Unknown appointment action")
-            if changed:
-                db.execute(
-                    "INSERT INTO events(reference,status,created) VALUES(?,?,?)",
-                    (
-                        ref,
-                        "Rescheduled"
-                        if previous_start
-                        else "Cancelled"
-                        if action == "cancel"
-                        else "Confirmed",
-                        now,
-                    ),
-                )
-            receipt = latest_receipt(db, ref, phone)
-            if previous_start:
-                receipt["previous_start"] = previous_start
-            result = {"receipt": receipt}
-            db.execute(
-                "INSERT INTO requests VALUES(?,?)",
-                (request, json.dumps({**result, "signature": signature})),
-            )
-        return result
+        owner_principal, denied = self._authorize(principal, phone)
+        if denied:
+            return denied
+        now_iso = clinic_now().isoformat()
+        # Hash all security & semantic parameters including `additional` and `owner_principal` (D-A1-04).
+        signature = hashlib.sha256(
+            json.dumps(
+                [
+                    action,
+                    target,
+                    phone,
+                    reference,
+                    source,
+                    bool(additional),
+                    owner_principal,
+                ]
+            ).encode()
+        ).hexdigest()
+        return self.backend.mutate(
+            action,
+            target,
+            phone,
+            request,
+            now_iso=now_iso,
+            signature=signature,
+            reference=reference,
+            source=source,
+            additional=bool(additional),
+            owner_principal=owner_principal,
+            make_reference=lambda: "AS-" + uuid4().hex[:8].upper(),
+        )
+
+
+__all__ = [
+    "DOCTORS",
+    "VISITS",
+    "ZONE",
+    "Clinic",
+    "clinic_now",
+    "latest_receipt",
+    "public",
+    "resolve_day",
+]

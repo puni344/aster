@@ -141,8 +141,9 @@ def number(text):
 
 
 class Conversation:
-    def __init__(self, clinic):
+    def __init__(self, clinic, *, principal=None):
         self.clinic = clinic
+        self.principal = principal
         self.id = uuid4().hex
         self.phone = self.pending = self.challenge = self.cancel_ref = (
             self.cancel_question
@@ -303,13 +304,25 @@ class Conversation:
                 "error": "PHONE_NOT_CONFIRMED",
                 "instruction": "Ask for the full number, read every digit back and wait for confirmation.",
             }
+        if self.principal is not None and not self.principal.permits_phone(self.phone):
+            return {
+                "error": "UNAUTHORIZED_CALLER",
+                "instruction": "Caller session is not authorized for that phone number.",
+            }
+        if self.principal is None and getattr(self.clinic, "auth_mode", None) == "enforced":
+            return {
+                "error": "UNAUTHORIZED_CALLER",
+                "instruction": "Caller identity could not be verified. Check with the clinic desk.",
+            }
         if request in self.last_result:
             cached_name, cached_args, cached = self.last_result[request]
             if cached_name != name or cached_args != arguments:
                 return {"error": "REQUEST_CONFLICT"}
             if "receipt" in cached:
                 current = self.clinic.receipt(
-                    cached["receipt"]["reference"], self.phone
+                    cached["receipt"]["reference"],
+                    self.phone,
+                    principal=self.principal,
                 )
                 if current and current["revision"] != cached["receipt"].get("revision"):
                     return {"receipt": current}
@@ -332,7 +345,7 @@ class Conversation:
                         "error": "MOVE_INTENT_REQUIRED",
                         "instruction": "Ask whether the caller wants to move an existing appointment.",
                     }
-                visits = self.clinic.owned(self.phone)
+                visits = self.clinic.owned(self.phone, principal=self.principal)
                 reference = arguments.get("reference", "").strip().upper()
                 if not reference and len(visits) > 1:
                     return {"error": "APPOINTMENT_AMBIGUOUS", "choices": visits}
@@ -363,6 +376,7 @@ class Conversation:
                     self.id + self.phone + request,
                     reference=visit["reference"],
                     source=source,
+                    principal=self.principal,
                 )
             else:
                 gate = self.confirm_slot(name, slot)
@@ -374,6 +388,7 @@ class Conversation:
                     self.phone,
                     self.id + self.phone + request,
                     additional=self.additional,
+                    principal=self.principal,
                 )
             if "receipt" in result:
                 self.additional = False
@@ -383,7 +398,7 @@ class Conversation:
                     "error": "RESCHEDULE_REQUIRED",
                     "instruction": "Move the visit atomically using reschedule_appointment.",
                 }
-            visits = self.clinic.owned(self.phone)
+            visits = self.clinic.owned(self.phone, principal=self.principal)
             reference = arguments.get("reference", "").strip().upper()
             if not reference and len(visits) > 1:
                 return {"error": "APPOINTMENT_AMBIGUOUS", "choices": visits}
@@ -417,6 +432,7 @@ class Conversation:
                 self.phone,
                 self.id + self.phone + request,
                 source=self.cancel_slot,
+                principal=self.principal,
             )
             self.cancel_question = self.cancel_ref = None
             self.cancel_ok = False

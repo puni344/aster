@@ -1,5 +1,6 @@
 """A fresh pipeline and conversation authority for every peer connection."""
 
+import asyncio
 import os
 import sqlite3
 from collections import deque
@@ -30,6 +31,7 @@ from pipecat.workers.runner import WorkerRunner
 
 from .clinic import clinic_now
 from .session import Conversation
+from .store import StorageUnavailableError
 
 PROMPT = """You are Aster Clinic's AI receptionist. Schedule only. For urgent medical issues direct callers to local emergency assistance. Be warm, concise, ask one question at a time.
 Always check availability before offering times. Offer at most three. Use doctor, date and time in speech, never slot IDs. Book only the slot the caller selected. When a tool returns CONFIRM_SLOT, ask the supplied question verbatim as your whole reply, wait for an explicit yes and call the tool again using the same visit. Never infer success. Report only tool results.
@@ -156,8 +158,8 @@ class ReceptionRTVI(RTVIProcessor):
         await self.send_server_message(provider_error(frame))
 
 
-def build_call(peer, clinic):
-    state = Conversation(clinic)
+def build_call(peer, clinic, *, principal=None):
+    state = Conversation(clinic, principal=principal)
     transport = SmallWebRTCTransport(
         peer, TransportParams(audio_in_enabled=True, audio_out_enabled=True)
     )
@@ -212,10 +214,13 @@ def build_call(peer, clinic):
     async def invoke(params):
         await worker.rtvi.send_server_message({"type": "tool-start"})
         try:
-            result = state.invoke(
-                params.function_name, params.arguments, params.tool_call_id
+            result = await asyncio.to_thread(
+                state.invoke,
+                params.function_name,
+                params.arguments,
+                params.tool_call_id,
             )
-        except sqlite3.Error:
+        except (sqlite3.Error, StorageUnavailableError):
             result = {
                 "error": "CLINIC_UNAVAILABLE",
                 "instruction": "Tell the caller that the operation could not be verified. Check the desk before retrying.",

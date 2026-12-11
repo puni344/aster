@@ -8,12 +8,14 @@ from pathlib import Path
 
 from dotenv import load_dotenv
 from fastapi import FastAPI, HTTPException, Query, Request
-from fastapi.responses import StreamingResponse
+from fastapi.responses import JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from loguru import logger
 from pydantic import BaseModel, Field
 
-from .clinic import Clinic, clinic_now
+from .clinic import clinic_now
+from .factory import create_clinic_from_env
+from .store import verify_caller_token
 
 ROOT = Path(__file__).resolve().parents[1]
 load_dotenv(ROOT / ".env")
@@ -27,27 +29,58 @@ def missing():
     ]
 
 
+def _resolve_caller_principal(request: Request):
+    auth_mode = os.getenv("ASTER_AUTH_MODE", "phone_confirmation_only").strip().lower()
+    secret = os.getenv("ASTER_CALLER_SECRET", "")
+    if auth_mode != "enforced" and not secret:
+        return None
+    if not secret:
+        raise HTTPException(503, "Caller token verification key is not configured")
+    auth = request.headers.get("authorization", "")
+    token = (
+        auth.split(" ", 1)[1].strip()
+        if auth.lower().startswith("bearer ")
+        else request.headers.get("x-caller-token", "")
+    )
+    principal = verify_caller_token(token, secret)
+    if principal is None:
+        raise HTTPException(401, "Valid caller authorization token required")
+    return principal
+
+
 @asynccontextmanager
 async def lifespan(app):
-    app.state.clinic = Clinic(os.getenv("ASTER_DB", str(ROOT / "aster.sqlite")))
+    app.state.clinic = create_clinic_from_env()
     app.state.handler = None
     app.state.calls = set()
-    yield
-    if app.state.handler:
-        await app.state.handler.close()
-    tasks = list(app.state.calls)
-    for task in tasks:
-        task.cancel()
-    await asyncio.gather(*tasks, return_exceptions=True)
+    try:
+        yield
+    finally:
+        if app.state.handler:
+            await app.state.handler.close()
+        tasks = list(app.state.calls)
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+        app.state.clinic.close()
 
 
 app = FastAPI(title="Aster Reception", lifespan=lifespan)
 
 
+@app.get("/api/ready")
+async def ready():
+    status = await asyncio.to_thread(app.state.clinic.health_check)
+    return JSONResponse(status, status_code=200 if status.get("ok") else 503)
+
+
 @app.get("/api/dashboard")
-def dashboard(day: date | None = None):
+async def dashboard(day: date | None = None):
+    snapshot = await asyncio.to_thread(
+        app.state.clinic.snapshot, day or clinic_now().date()
+    )
     return {
-        **app.state.clinic.snapshot(day or clinic_now().date()),
+        **snapshot,
         "missing": missing(),
     }
 
@@ -83,7 +116,8 @@ class Offer(BaseModel):
 
 
 @app.post("/api/offer")
-async def offer(body: Offer):
+async def offer(body: Offer, request: Request):
+    principal = _resolve_caller_principal(request)
     if missing():
         raise HTTPException(503, "Voice configuration missing: " + ", ".join(missing()))
     from pipecat.transports.smallwebrtc.request_handler import (
@@ -99,7 +133,7 @@ async def offer(body: Offer):
     async def start(peer):
         async def run():
             try:
-                await build_call(peer, app.state.clinic)
+                await build_call(peer, app.state.clinic, principal=principal)
             finally:
                 await peer.disconnect()
 
@@ -124,7 +158,8 @@ class Candidates(BaseModel):
 
 
 @app.patch("/api/offer")
-async def patch(body: Candidates):
+async def patch(body: Candidates, request: Request):
+    _resolve_caller_principal(request)
     from pipecat.transports.smallwebrtc.request_handler import (
         IceCandidate,
         SmallWebRTCPatchRequest,
