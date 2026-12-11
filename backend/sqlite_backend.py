@@ -144,7 +144,9 @@ class SqliteClinicBackend:
                         (f"{doctor}-{day}-{hour}", doctor, start.isoformat()),
                     )
 
-    def fetch_snapshot_rows(self, day, now_iso: str) -> dict[str, Any]:
+    def fetch_snapshot_rows(
+        self, day, now_iso: str, *, owner_principal: str | None = None
+    ) -> dict[str, Any]:
         with self._tx() as db:
             doctors = [dict(r) for r in db.execute(DOCTORS_QUERY)]
             for doctor in doctors:
@@ -158,9 +160,19 @@ class SqliteClinicBackend:
                         (now_iso, doctor["id"], f"{day}%"),
                     )
                 ]
-            visits = [
-                mask_visit(r) for r in db.execute(VISITS + " ORDER BY s.start,a.created")
-            ]
+            if owner_principal is not None:
+                visits = [
+                    mask_visit(r)
+                    for r in db.execute(
+                        VISITS
+                        + " WHERE a.owner_principal=? ORDER BY s.start,a.created",
+                        (owner_principal,),
+                    )
+                ]
+            else:
+                visits = [
+                    mask_visit(r) for r in db.execute(VISITS + " ORDER BY s.start,a.created")
+                ]
             revision = db.execute("SELECT coalesce(max(id),0) FROM events").fetchone()[0]
             return {"doctors": doctors, "appointments": visits, "revision": revision}
 
@@ -172,6 +184,37 @@ class SqliteClinicBackend:
                     "SELECT * FROM events WHERE id>? ORDER BY id LIMIT 100", (after,)
                 )
             ]
+
+    def changes_for_principal(
+        self, after: int, owner_principal: str
+    ) -> tuple[list[dict[str, Any]], int]:
+        with self._tx() as db:
+            rows = [
+                dict(r)
+                for r in db.execute(
+                    """
+                    SELECT e.id, e.reference, e.status, e.created, a.owner_principal AS _owner
+                    FROM events e
+                    LEFT JOIN appointments a ON a.reference = e.reference
+                    WHERE e.id > ?
+                    ORDER BY e.id
+                    LIMIT 100
+                    """,
+                    (after,),
+                )
+            ]
+            cursor = rows[-1]["id"] if rows else after
+            filtered = [
+                {
+                    "id": r["id"],
+                    "reference": r["reference"],
+                    "status": r["status"],
+                    "created": r["created"],
+                }
+                for r in rows
+                if r["_owner"] == owner_principal
+            ]
+            return filtered, cursor
 
     def receipt(
         self, reference: str, phone: str, *, owner_principal: str | None = None
@@ -347,6 +390,15 @@ class SqliteClinicBackend:
             result = {"receipt": receipt}
             db.execute(
                 "INSERT INTO requests VALUES(?,?)",
-                (request, json.dumps({**result, "signature": signature})),
+                (
+                    request,
+                    json.dumps(
+                        {
+                            **result,
+                            "signature": signature,
+                            "owner_principal": owner_principal,
+                        }
+                    ),
+                ),
             )
         return result

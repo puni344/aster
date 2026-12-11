@@ -18,6 +18,8 @@ def _evaluate_raw_tables(
     appointments: list[dict[str, Any]],
     events: list[dict[str, Any]],
     requests: list[dict[str, Any]],
+    *,
+    require_owner_principal: bool = False,
 ) -> dict[str, Any]:
     """Verify structural and semantic invariants purely from raw persisted rows."""
     violations: list[str] = []
@@ -39,6 +41,10 @@ def _evaluate_raw_tables(
         status = a["status"]
         if status not in {"Confirmed", "Cancelled"}:
             violations.append(f"INVALID_APPOINTMENT_STATUS:{ref}:{status}")
+        if not a.get("created"):
+            violations.append(f"APPOINTMENT_MISSING_CREATED_TIMESTAMP:{ref}")
+        if require_owner_principal and not a.get("owner_principal"):
+            violations.append(f"MISSING_OWNER_PRINCIPAL:{ref}")
         if status == "Confirmed":
             confirmed_by_slot[slot_id] += 1
             if a.get("cancelled") is not None:
@@ -66,6 +72,19 @@ def _evaluate_raw_tables(
         cancelled_events = sum(1 for st in statuses if st == "Cancelled")
         if confirmed_events != 1:
             violations.append(f"INVALID_CONFIRMED_EVENT_COUNT:{ref}:{confirmed_events}")
+        valid_seq = bool(statuses) and statuses[0] == "Confirmed"
+        if valid_seq:
+            if a["status"] == "Confirmed":
+                valid_seq = all(st == "Rescheduled" for st in statuses[1:])
+            elif a["status"] == "Cancelled":
+                valid_seq = (
+                    statuses[-1] == "Cancelled"
+                    and all(st == "Rescheduled" for st in statuses[1:-1])
+                )
+            else:
+                valid_seq = False
+        if not valid_seq and confirmed_events == 1:
+            violations.append(f"INVALID_EVENT_SEQUENCE:{ref}:{statuses}")
         if a["status"] == "Confirmed":
             if cancelled_events != 0:
                 violations.append(f"CONFIRMED_HAS_CANCEL_EVENT:{ref}:{cancelled_events}")
@@ -77,6 +96,7 @@ def _evaluate_raw_tables(
             if not statuses or statuses[-1] != "Cancelled":
                 violations.append(f"CANCELLED_LAST_EVENT_MISMATCH:{ref}:{statuses}")
 
+    seen_rev_states: dict[tuple[str, int], tuple[str, str]] = {}
     for req in requests:
         req_id = req["id"]
         raw = req["result"]
@@ -92,6 +112,29 @@ def _evaluate_raw_tables(
         ref = receipt.get("reference")
         if ref not in appt_map:
             violations.append(f"REQUEST_ORPHAN_RECEIPT:{req_id}:{ref}")
+        else:
+            appt = appt_map[ref]
+            if "owner_principal" in parsed and parsed.get("owner_principal") != appt.get("owner_principal"):
+                violations.append(
+                    f"PRINCIPAL_OWNERSHIP_MISMATCH:{req_id}:{ref}:{parsed.get('owner_principal')}:{appt.get('owner_principal')}"
+                )
+            masked_expected = "•••• " + appt["phone"][-4:]
+            if receipt.get("phone") != masked_expected:
+                violations.append(f"REQUEST_PHONE_MISMATCH:{req_id}:{ref}")
+            ev_list = events_by_ref.get(ref, [])
+            max_rev = max((int(e["id"]) for e in ev_list), default=0)
+            rev = receipt.get("revision")
+            if isinstance(rev, bool) or not isinstance(rev, int) or rev <= 0 or rev > max_rev:
+                violations.append(f"REQUEST_INVALID_REVISION:{req_id}:{ref}:{rev}")
+            else:
+                state_sig = (str(receipt.get("status")), str(receipt.get("slot_id")))
+                prev_sig = seen_rev_states.get((ref, rev))
+                if prev_sig is not None and prev_sig != state_sig:
+                    violations.append(f"REQUEST_REVISION_CONFLICT:{req_id}:{ref}:{rev}")
+                else:
+                    seen_rev_states[(ref, rev)] = state_sig
+            if receipt.get("status") == "Cancelled" and appt["status"] != "Cancelled":
+                violations.append(f"CANCEL_OUTCOME_MISMATCH:{req_id}:{ref}:{appt['status']}")
         if not isinstance(parsed.get("signature"), str) or not parsed["signature"]:
             violations.append(f"REQUEST_MISSING_SIGNATURE:{req_id}")
 
@@ -110,7 +153,9 @@ def _evaluate_raw_tables(
     }
 
 
-def verify_sqlite_persisted_state(db_path: Any) -> dict[str, Any]:
+def verify_sqlite_persisted_state(
+    db_path: Any, *, require_owner_principal: bool = False
+) -> dict[str, Any]:
     """Inspect SQLite database tables directly without calling Clinic."""
     with closing(sqlite3.connect(db_path, timeout=5)) as db:
         db.row_factory = sqlite3.Row
@@ -119,10 +164,19 @@ def verify_sqlite_persisted_state(db_path: Any) -> dict[str, Any]:
         appointments = [dict(r) for r in db.execute("SELECT * FROM appointments").fetchall()]
         events = [dict(r) for r in db.execute("SELECT * FROM events ORDER BY id ASC").fetchall()]
         requests = [dict(r) for r in db.execute("SELECT * FROM requests").fetchall()]
-    return _evaluate_raw_tables(doctors, slots, appointments, events, requests)
+    return _evaluate_raw_tables(
+        doctors,
+        slots,
+        appointments,
+        events,
+        requests,
+        require_owner_principal=require_owner_principal,
+    )
 
 
-def verify_postgres_persisted_state(dsn: str) -> dict[str, Any]:
+def verify_postgres_persisted_state(
+    dsn: str, *, require_owner_principal: bool = False
+) -> dict[str, Any]:
     """Inspect PostgreSQL tables directly over an independent psycopg connection."""
     with psycopg.connect(dsn, row_factory=dict_row, connect_timeout=15) as conn, conn.cursor() as cur:
         cur.execute("SELECT * FROM doctors")
@@ -135,4 +189,11 @@ def verify_postgres_persisted_state(dsn: str) -> dict[str, Any]:
         events = cur.fetchall()
         cur.execute("SELECT * FROM requests")
         requests = cur.fetchall()
-    return _evaluate_raw_tables(doctors, slots, appointments, events, requests)
+    return _evaluate_raw_tables(
+        doctors,
+        slots,
+        appointments,
+        events,
+        requests,
+        require_owner_principal=require_owner_principal,
+    )

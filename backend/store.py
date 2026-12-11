@@ -26,6 +26,7 @@ class CallerPrincipal:
 
     subject: str
     authorized_phones: frozenset[str] = frozenset()
+    role: str = "patient"
 
     def permits_phone(self, phone: str) -> bool:
         if not self.subject:
@@ -40,16 +41,19 @@ def sign_caller_token(
     phones: list[str] | tuple[str, ...] | set[str],
     secret: str,
     *,
+    role: str = "patient",
     ttl_seconds: int = 900,
     now_epoch: int | None = None,
 ) -> str:
     """Create an HMAC-SHA256 caller token for signaling authentication."""
     now = int(time.time()) if now_epoch is None else int(now_epoch)
-    payload = {
+    payload: dict[str, Any] = {
         "sub": subject,
         "phones": sorted(set(phones)),
         "exp": now + int(ttl_seconds),
     }
+    if role != "patient":
+        payload["role"] = role
     raw = json.dumps(payload, separators=(",", ":"), sort_keys=True).encode("utf-8")
     b64 = base64.urlsafe_b64encode(raw).decode("ascii").rstrip("=")
     sig = hmac.new(secret.encode("utf-8"), b64.encode("ascii"), hashlib.sha256).hexdigest()
@@ -76,17 +80,20 @@ def verify_caller_token(
     sub = payload.get("sub")
     phones = payload.get("phones")
     exp = payload.get("exp")
+    role = payload.get("role", "patient")
     now = int(time.time()) if now_epoch is None else int(now_epoch)
     if (
         not isinstance(sub, str)
         or not sub.strip()
         or not isinstance(phones, list)
         or not all(isinstance(p, str) for p in phones)
+        or isinstance(exp, bool)
         or not isinstance(exp, int)
         or exp < now
+        or role not in {"patient", "desk"}
     ):
         return None
-    return CallerPrincipal(subject=sub.strip(), authorized_phones=frozenset(phones))
+    return CallerPrincipal(subject=sub.strip(), authorized_phones=frozenset(phones), role=role)
 
 
 class ClinicBackend(Protocol):
@@ -102,9 +109,11 @@ class ClinicBackend(Protocol):
 
     def ensure_day_slots(self, day: Any, hours: tuple[int, ...], zone: Any, doctors: list[tuple[str, str, str, int]], now_fn: Any) -> None: ...
 
-    def fetch_snapshot_rows(self, day: Any, now_iso: str) -> dict[str, Any]: ...
+    def fetch_snapshot_rows(self, day: Any, now_iso: str, *, owner_principal: str | None = None) -> dict[str, Any]: ...
 
     def changes(self, after: int) -> list[dict[str, Any]]: ...
+
+    def changes_for_principal(self, after: int, owner_principal: str) -> tuple[list[dict[str, Any]], int]: ...
 
     def receipt(self, reference: str, phone: str, *, owner_principal: str | None = None) -> dict[str, Any] | None: ...
 

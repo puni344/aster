@@ -54,6 +54,7 @@ async def lifespan(app):
     app.state.clinic = create_clinic_from_env()
     app.state.handler = None
     app.state.calls = set()
+    app.state.pc_owners = {}
     try:
         yield
     finally:
@@ -63,6 +64,7 @@ async def lifespan(app):
         for task in tasks:
             task.cancel()
         await asyncio.gather(*tasks, return_exceptions=True)
+        app.state.pc_owners.clear()
         app.state.clinic.close()
 
 
@@ -76,10 +78,24 @@ async def ready():
 
 
 @app.get("/api/dashboard")
-async def dashboard(day: date | None = None):
-    snapshot = await asyncio.to_thread(
-        app.state.clinic.snapshot, day or clinic_now().date()
-    )
+async def dashboard(request: Request = None, day: date | None = None):
+    if request is not None:
+        principal = _resolve_caller_principal(request)
+    elif os.getenv("ASTER_AUTH_MODE", "phone_confirmation_only").strip().lower() == "enforced":
+        raise HTTPException(401, "Valid caller authorization token required")
+    else:
+        principal = None
+    if principal is not None:
+        snapshot = await asyncio.to_thread(
+            app.state.clinic.snapshot,
+            day or clinic_now().date(),
+            principal=principal,
+        )
+    else:
+        snapshot = await asyncio.to_thread(
+            app.state.clinic.snapshot,
+            day or clinic_now().date(),
+        )
     return {
         **snapshot,
         "missing": missing(),
@@ -90,14 +106,22 @@ async def dashboard(day: date | None = None):
 async def events(
     request: Request, after: int = Query(default=0, ge=0, le=9223372036854775807)
 ):
+    principal = _resolve_caller_principal(request)
+
     async def stream():
         last = request.headers.get("last-event-id", "")
         cursor = max(after, int(last) if last.isdigit() and len(last) < 19 else 0, 0)
         while not await request.is_disconnected():
-            rows = await asyncio.to_thread(app.state.clinic.changes, cursor)
+            if principal is not None and principal.role != "desk":
+                rows, cursor = await asyncio.to_thread(
+                    app.state.clinic.changes_for_principal, cursor, principal
+                )
+            else:
+                rows = await asyncio.to_thread(app.state.clinic.changes, cursor)
+                if rows:
+                    cursor = rows[-1]["id"]
             for row in rows:
-                cursor = row["id"]
-                yield f"id: {cursor}\ndata: {json.dumps(row)}\n\n"
+                yield f"id: {row['id']}\ndata: {json.dumps(row)}\n\n"
             if not rows:
                 yield ": heartbeat\n\n"
             await asyncio.sleep(1)
@@ -119,6 +143,11 @@ class Offer(BaseModel):
 @app.post("/api/offer")
 async def offer(body: Offer, request: Request):
     principal = _resolve_caller_principal(request)
+    owner_key = principal.subject if principal is not None else None
+    if body.pc_id and body.pc_id in app.state.pc_owners:
+        existing_owner = app.state.pc_owners[body.pc_id]
+        if existing_owner != owner_key:
+            raise HTTPException(403, "Signaling session is owned by another caller")
     if missing():
         raise HTTPException(503, "Voice configuration missing: " + ", ".join(missing()))
     from pipecat.transports.smallwebrtc.request_handler import (
@@ -139,6 +168,10 @@ async def offer(body: Offer, request: Request):
         raise RuntimeError("Voice builder does not accept authenticated caller principal")
 
     async def start(peer):
+        pc_id = getattr(peer, "pc_id", None)
+        if pc_id:
+            app.state.pc_owners[pc_id] = owner_key
+
         async def run():
             try:
                 if accepts_principal:
@@ -146,6 +179,8 @@ async def offer(body: Offer, request: Request):
                 else:
                     await build_call(peer, app.state.clinic)
             finally:
+                if pc_id:
+                    app.state.pc_owners.pop(pc_id, None)
                 await peer.disconnect()
 
         task = asyncio.create_task(run())
@@ -170,14 +205,20 @@ class Candidates(BaseModel):
 
 @app.patch("/api/offer")
 async def patch(body: Candidates, request: Request):
-    _resolve_caller_principal(request)
+    principal = _resolve_caller_principal(request)
+    owner_key = principal.subject if principal is not None else None
+    if not app.state.handler:
+        raise HTTPException(404, "Call ended")
+    if body.pc_id in app.state.pc_owners:
+        if app.state.pc_owners[body.pc_id] != owner_key:
+            raise HTTPException(403, "Signaling session is owned by another caller")
+    elif getattr(app.state.clinic, "auth_mode", None) == "enforced":
+        raise HTTPException(404, "Call ended")
     from pipecat.transports.smallwebrtc.request_handler import (
         IceCandidate,
         SmallWebRTCPatchRequest,
     )
 
-    if not app.state.handler:
-        raise HTTPException(404, "Call ended")
     await app.state.handler.handle_patch_request(
         SmallWebRTCPatchRequest(
             body.pc_id, [IceCandidate(**c.model_dump()) for c in body.candidates]

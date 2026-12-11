@@ -112,10 +112,13 @@ class Clinic:
     def seed(self, day):
         self.backend.ensure_day_slots(day, SLOT_HOURS, ZONE, DOCTORS, clinic_now)
 
-    def snapshot(self, day):
+    def snapshot(self, day, *, principal: CallerPrincipal | None = None):
         self.seed(day)
         now = clinic_now().isoformat()
-        rows = self.backend.fetch_snapshot_rows(day, now)
+        scope_owner: str | None = None
+        if principal is not None and principal.role != "desk":
+            scope_owner = principal.subject
+        rows = self.backend.fetch_snapshot_rows(day, now, owner_principal=scope_owner)
         return {
             "date": str(day),
             "today": str(clinic_now().date()),
@@ -126,6 +129,13 @@ class Clinic:
 
     def changes(self, after):
         return self.backend.changes(after)
+
+    def changes_for_principal(self, after: int, principal: CallerPrincipal) -> tuple[list[dict[str, Any]], int]:
+        if principal.role == "desk":
+            rows = self.backend.changes(after)
+            cursor = int(rows[-1]["id"]) if rows else after
+            return rows, cursor
+        return self.backend.changes_for_principal(after, principal.subject)
 
     def available(self, doctor="", specialty="", date="", preferred_time=""):
         try:
@@ -246,11 +256,18 @@ class Clinic:
                 ]
             ).encode()
         ).hexdigest()
+        # Scope authenticated principals' idempotency namespaces to avoid cross-tenant
+        # key collisions or request-key probing while keeping anonymous mode unchanged.
+        storage_request = (
+            f"p:{len(owner_principal)}:{owner_principal}:{request}"
+            if owner_principal is not None
+            else request
+        )
         return self.backend.mutate(
             action,
             target,
             phone,
-            request,
+            storage_request,
             now_iso=now_iso,
             signature=signature,
             reference=reference,

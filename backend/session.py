@@ -1,6 +1,7 @@
 """Authority derives from adjacent completed turns in one call."""
 
 import re
+import threading
 import unicodedata
 from datetime import datetime
 from uuid import uuid4
@@ -145,6 +146,8 @@ class Conversation:
         self.clinic = clinic
         self.principal = principal
         self.id = uuid4().hex
+        self._lock = threading.RLock()
+        self._inflight: dict[str, threading.Event] = {}
         self.phone = self.pending = self.challenge = self.cancel_ref = (
             self.cancel_question
         ) = None
@@ -156,11 +159,23 @@ class Conversation:
         self.proposal = self.slot_question = self.agreed = None
         self.last_result = {}
 
+    def close(self):
+        with self._lock:
+            self.closed = True
+
+    def _storage_request_id(self, phone: str, request: str) -> str:
+        return f"{self.id}:{len(phone)}:{phone}:{request}"
+
     @property
     def masked(self):
-        return "•••• " + self.phone[-4:] if self.phone else None
+        with self._lock:
+            return "•••• " + self.phone[-4:] if self.phone else None
 
     def user(self, text):
+        with self._lock:
+            self._user_locked(text)
+
+    def _user_locked(self, text):
         reply = clean(text)
         if re.search(r"\bcancel\b", reply):
             self.moving, self.additional = False, False
@@ -217,6 +232,10 @@ class Conversation:
                 self.pending = None
 
     def assistant(self, text, interrupted=False):
+        with self._lock:
+            self._assistant_locked(text, interrupted=interrupted)
+
+    def _assistant_locked(self, text, interrupted=False):
         if not text and not interrupted:
             return
         self.agreed = None
@@ -243,27 +262,42 @@ class Conversation:
             self.challenge = "slot"
 
     def confirm_slot(self, action, slot, origin=None):
-        key = (self.phone, action, slot, origin)
-        if self.agreed == key:
-            self.agreed = None
+        with self._lock:
+            key = (self.phone, action, slot, origin)
+            if self.agreed == key:
+                self.agreed = None
+                return None
+            self.agreed = self.challenge = None
+            self.proposal = key
+            item = self.offered[slot]
+            when = datetime.fromisoformat(item["start"]).strftime("%d %B at %H:%M")
+            self.slot_question = f"Should I book {item['doctor']} on {when}?"
+            if origin:
+                current = datetime.fromisoformat(origin[2]).strftime("%d %B at %H:%M")
+                self.slot_question = f"Should I move your visit with {origin[3]} on {current} to {item['doctor']} on {when}?"
+            return {
+                "error": "CONFIRM_SLOT",
+                "question": self.slot_question,
+                "instruction": "Say the question exactly. Wait for the caller to confirm before calling again.",
+            }
+
+    def reconcile(self, request: str):
+        """Reconcile a previously committed receipt for `request` directly from Clinic."""
+        with self._lock:
+            cached = self.last_result.get(request)
+            phone = self.phone
+            principal = self.principal
+        if not cached:
             return None
-        self.agreed = self.challenge = None
-        self.proposal = key
-        item = self.offered[slot]
-        when = datetime.fromisoformat(item["start"]).strftime("%d %B at %H:%M")
-        self.slot_question = f"Should I book {item['doctor']} on {when}?"
-        if origin:
-            current = datetime.fromisoformat(origin[2]).strftime("%d %B at %H:%M")
-            self.slot_question = f"Should I move your visit with {origin[3]} on {current} to {item['doctor']} on {when}?"
-        return {
-            "error": "CONFIRM_SLOT",
-            "question": self.slot_question,
-            "instruction": "Say the question exactly. Wait for the caller to confirm before calling again.",
-        }
+        _, _, payload = cached
+        if "receipt" not in payload or not phone:
+            return payload
+        current = self.clinic.receipt(payload["receipt"]["reference"], phone, principal=principal)
+        if current:
+            return {"receipt": current}
+        return payload
 
     def invoke(self, name, arguments, request):
-        if self.closed:
-            return {"error": "CALL_ENDED"}
         fields = {
             "check_doctor_availability": {
                 "doctor",
@@ -276,7 +310,8 @@ class Conversation:
             "cancel_appointment": {"reference"},
         }
         if name not in fields:
-            return {"error": "UNKNOWN_TOOL"}
+            with self._lock:
+                return {"error": "CALL_ENDED"} if self.closed else {"error": "UNKNOWN_TOOL"}
         if (
             not isinstance(arguments, dict)
             or not arguments.keys() <= fields[name]
@@ -284,164 +319,240 @@ class Conversation:
             or not isinstance(request, str)
             or not 0 < len(request) <= 256
         ):
-            return {"error": "INVALID_ARGUMENT"}
+            with self._lock:
+                return {"error": "CALL_ENDED"} if self.closed else {"error": "INVALID_ARGUMENT"}
+
         if name == "check_doctor_availability":
-            self.agreed = self.proposal = self.slot_question = None
-            result = self.clinic.available(
-                **{
+            with self._lock:
+                if self.closed:
+                    return {"error": "CALL_ENDED"}
+                self.agreed = self.proposal = self.slot_question = None
+                avail_args = {
                     k: arguments.get(k, "")
                     for k in ("doctor", "specialty", "date", "preferred_time")
                 }
-            )
-            self.offered.update(
-                (s["slot_id"], s)
-                for k in ("slots", "alternatives")
-                for s in result.get(k, [])
-            )
+            result = self.clinic.available(**avail_args)
+            with self._lock:
+                self.offered.update(
+                    (s["slot_id"], s)
+                    for k in ("slots", "alternatives")
+                    for s in result.get(k, [])
+                )
             return result
-        if not self.phone:
-            return {
-                "error": "PHONE_NOT_CONFIRMED",
-                "instruction": "Ask for the full number, read every digit back and wait for confirmation.",
-            }
-        if self.principal is not None and not self.principal.permits_phone(self.phone):
-            return {
-                "error": "UNAUTHORIZED_CALLER",
-                "instruction": "Caller session is not authorized for that phone number.",
-            }
-        if self.principal is None and getattr(self.clinic, "auth_mode", None) == "enforced":
-            return {
-                "error": "UNAUTHORIZED_CALLER",
-                "instruction": "Caller identity could not be verified. Check with the clinic desk.",
-            }
-        if request in self.last_result:
-            cached_name, cached_args, cached = self.last_result[request]
-            if cached_name != name or cached_args != arguments:
-                return {"error": "REQUEST_CONFLICT"}
+
+        # Coordinate same-request executions without holding self._lock across DB I/O.
+        while True:
+            with self._lock:
+                pending_ev = self._inflight.get(request)
+                if pending_ev is None:
+                    if self.closed:
+                        return {"error": "CALL_ENDED"}
+                    if not self.phone:
+                        return {
+                            "error": "PHONE_NOT_CONFIRMED",
+                            "instruction": "Ask for the full number, read every digit back and wait for confirmation.",
+                        }
+                    if self.principal is not None and not self.principal.permits_phone(self.phone):
+                        return {
+                            "error": "UNAUTHORIZED_CALLER",
+                            "instruction": "Caller session is not authorized for that phone number.",
+                        }
+                    if (
+                        self.principal is None
+                        and getattr(self.clinic, "auth_mode", None) == "enforced"
+                    ):
+                        return {
+                            "error": "UNAUTHORIZED_CALLER",
+                            "instruction": "Caller identity could not be verified. Check with the clinic desk.",
+                        }
+                    if request in self.last_result:
+                        cached_name, cached_args, cached = self.last_result[request]
+                        if cached_name != name or cached_args != arguments:
+                            return {"error": "REQUEST_CONFLICT"}
+                        phone_snap = self.phone
+                        principal_snap = self.principal
+                        break_cached = (cached, phone_snap, principal_snap)
+                    else:
+                        break_cached = None
+                        inflight_ev = threading.Event()
+                        self._inflight[request] = inflight_ev
+                    break
+            pending_ev.wait(timeout=30.0)
+
+        if break_cached is not None:
+            cached, phone_snap, principal_snap = break_cached
             if "receipt" in cached:
                 current = self.clinic.receipt(
                     cached["receipt"]["reference"],
-                    self.phone,
-                    principal=self.principal,
+                    phone_snap,
+                    principal=principal_snap,
                 )
                 if current and current["revision"] != cached["receipt"].get("revision"):
                     return {"receipt": current}
             return cached
-        if name in {"book_appointment", "reschedule_appointment"}:
-            if name == "book_appointment" and self.moving:
-                return {
-                    "error": "RESCHEDULE_REQUIRED",
-                    "instruction": "Use reschedule_appointment to move the existing visit.",
-                }
-            slot = arguments.get("slot_id")
-            if slot not in self.offered:
-                return {
-                    "error": "SLOT_UNAVAILABLE",
-                    "instruction": "Check availability first.",
-                }
-            if name == "reschedule_appointment":
-                if not self.moving:
-                    return {
-                        "error": "MOVE_INTENT_REQUIRED",
-                        "instruction": "Ask whether the caller wants to move an existing appointment.",
-                    }
-                visits = self.clinic.owned(self.phone, principal=self.principal)
-                reference = arguments.get("reference", "").strip().upper()
-                if not reference and len(visits) > 1:
-                    return {"error": "APPOINTMENT_AMBIGUOUS", "choices": visits}
-                visit = next(
-                    (v for v in visits if not reference or v["reference"] == reference),
-                    None,
-                )
-                if not visit:
-                    return {"error": "APPOINTMENT_NOT_FOUND"}
-                ref = visit["reference"]
-                source = arguments.get("source_slot_id") or self.known_slots.get(ref)
-                if not source:
-                    self.known_slots[ref] = visit["slot_id"]
-                    return {
-                        "error": "SOURCE_REQUIRED",
-                        "visit": visit,
-                        "instruction": "Verify this is the intended visit, then use its original slot ID.",
-                    }
-                gate = self.confirm_slot(
-                    name, slot, (ref, source, visit["start"], visit["name"])
-                )
-                if gate:
-                    return gate
+
+        try:
+            if name in {"book_appointment", "reschedule_appointment"}:
+                with self._lock:
+                    if self.closed:
+                        return {"error": "CALL_ENDED"}
+                    if name == "book_appointment" and self.moving:
+                        return {
+                            "error": "RESCHEDULE_REQUIRED",
+                            "instruction": "Use reschedule_appointment to move the existing visit.",
+                        }
+                    slot = arguments.get("slot_id")
+                    if slot not in self.offered:
+                        return {
+                            "error": "SLOT_UNAVAILABLE",
+                            "instruction": "Check availability first.",
+                        }
+                    phone_snap = self.phone
+                    principal_snap = self.principal
+                    if name == "book_appointment":
+                        gate = self.confirm_slot(name, slot)
+                        if gate:
+                            return gate
+                        additional_snap = self.additional
+                        storage_req = self._storage_request_id(phone_snap, request)
+                        action_kind = "book"
+                    else:
+                        if not self.moving:
+                            return {
+                                "error": "MOVE_INTENT_REQUIRED",
+                                "instruction": "Ask whether the caller wants to move an existing appointment.",
+                            }
+                        reference_arg = arguments.get("reference", "").strip().upper()
+                        explicit_source = arguments.get("source_slot_id")
+                        known_copy = dict(self.known_slots)
+                        action_kind = "move"
+
+                if action_kind == "book":
+                    result = self.clinic.mutate(
+                        "book",
+                        slot,
+                        phone_snap,
+                        storage_req,
+                        additional=additional_snap,
+                        principal=principal_snap,
+                    )
+                else:
+                    visits = self.clinic.owned(phone_snap, principal=principal_snap)
+                    with self._lock:
+                        if self.closed:
+                            return {"error": "CALL_ENDED"}
+                        if self.phone != phone_snap or not self.moving:
+                            return {
+                                "error": "MOVE_INTENT_REQUIRED",
+                                "instruction": "Confirm the caller's phone and reschedule intent before moving.",
+                            }
+                        if not reference_arg and len(visits) > 1:
+                            return {"error": "APPOINTMENT_AMBIGUOUS", "choices": visits}
+                        visit = next(
+                            (v for v in visits if not reference_arg or v["reference"] == reference_arg),
+                            None,
+                        )
+                        if not visit:
+                            return {"error": "APPOINTMENT_NOT_FOUND"}
+                        ref = visit["reference"]
+                        source = explicit_source or self.known_slots.get(ref) or known_copy.get(ref)
+                        if not source:
+                            self.known_slots[ref] = visit["slot_id"]
+                            return {
+                                "error": "SOURCE_REQUIRED",
+                                "visit": visit,
+                                "instruction": "Verify this is the intended visit, then use its original slot ID.",
+                            }
+                        gate = self.confirm_slot(
+                            name, slot, (ref, source, visit["start"], visit["name"])
+                        )
+                        if gate:
+                            return gate
+                        storage_req = self._storage_request_id(phone_snap, request)
+                    result = self.clinic.mutate(
+                        "move",
+                        slot,
+                        phone_snap,
+                        storage_req,
+                        reference=ref,
+                        source=source,
+                        principal=principal_snap,
+                    )
+            elif name == "cancel_appointment":
+                with self._lock:
+                    if self.closed:
+                        return {"error": "CALL_ENDED"}
+                    if self.moving:
+                        return {
+                            "error": "RESCHEDULE_REQUIRED",
+                            "instruction": "Move the visit atomically using reschedule_appointment.",
+                        }
+                    phone_snap = self.phone
+                    principal_snap = self.principal
+                    reference_arg = arguments.get("reference", "").strip().upper()
+                visits = self.clinic.owned(phone_snap, principal=principal_snap)
+                with self._lock:
+                    if self.closed:
+                        return {"error": "CALL_ENDED"}
+                    if self.phone != phone_snap or self.moving:
+                        return {
+                            "error": "CONFIRMATION_REQUIRED",
+                            "instruction": "Reconfirm cancellation details with the caller.",
+                        }
+                    if not reference_arg and len(visits) > 1:
+                        return {"error": "APPOINTMENT_AMBIGUOUS", "choices": visits}
+                    visit = next(
+                        (v for v in visits if not reference_arg or v["reference"] == reference_arg),
+                        None,
+                    )
+                    if not visit:
+                        return {"error": "APPOINTMENT_NOT_FOUND"}
+                    ref = visit["reference"]
+                    if (
+                        ref != self.cancel_ref
+                        or visit["slot_id"] != self.cancel_slot
+                        or not self.cancel_ok
+                    ):
+                        when = datetime.fromisoformat(visit["start"]).strftime(
+                            "%d %B at %H:%M"
+                        )
+                        self.cancel_slot = visit["slot_id"]
+                        self.cancel_ref = ref
+                        self.cancel_ok = False
+                        self.cancel_question = (
+                            f"Should I cancel your appointment with {visit['name']} on {when}?"
+                        )
+                        return {
+                            "error": "CONFIRMATION_REQUIRED",
+                            "reference": ref,
+                            "question": self.cancel_question,
+                        }
+                    cancel_slot_snap = self.cancel_slot
+                    storage_req = self._storage_request_id(phone_snap, request)
+                    self.cancel_question = self.cancel_ref = None
+                    self.cancel_ok = False
                 result = self.clinic.mutate(
-                    "move",
-                    slot,
-                    self.phone,
-                    self.id + self.phone + request,
-                    reference=visit["reference"],
-                    source=source,
-                    principal=self.principal,
+                    "cancel",
+                    ref,
+                    phone_snap,
+                    storage_req,
+                    source=cancel_slot_snap,
+                    principal=principal_snap,
                 )
             else:
-                gate = self.confirm_slot(name, slot)
-                if gate:
-                    return gate
-                result = self.clinic.mutate(
-                    "book",
-                    slot,
-                    self.phone,
-                    self.id + self.phone + request,
-                    additional=self.additional,
-                    principal=self.principal,
-                )
+                return {"error": "UNKNOWN_TOOL"}
+
             if "receipt" in result:
-                self.additional = False
-        elif name == "cancel_appointment":
-            if self.moving:
-                return {
-                    "error": "RESCHEDULE_REQUIRED",
-                    "instruction": "Move the visit atomically using reschedule_appointment.",
-                }
-            visits = self.clinic.owned(self.phone, principal=self.principal)
-            reference = arguments.get("reference", "").strip().upper()
-            if not reference and len(visits) > 1:
-                return {"error": "APPOINTMENT_AMBIGUOUS", "choices": visits}
-            visit = next(
-                (v for v in visits if not reference or v["reference"] == reference),
-                None,
-            )
-            if not visit:
-                return {"error": "APPOINTMENT_NOT_FOUND"}
-            ref = visit["reference"]
-            if (
-                ref != self.cancel_ref
-                or visit["slot_id"] != self.cancel_slot
-                or not self.cancel_ok
-            ):
-                when = datetime.fromisoformat(visit["start"]).strftime("%d %B at %H:%M")
-                self.cancel_slot = visit["slot_id"]
-                self.cancel_ref = ref
-                self.cancel_ok = False
-                self.cancel_question = (
-                    f"Should I cancel your appointment with {visit['name']} on {when}?"
-                )
-                return {
-                    "error": "CONFIRMATION_REQUIRED",
-                    "reference": ref,
-                    "question": self.cancel_question,
-                }
-            result = self.clinic.mutate(
-                "cancel",
-                ref,
-                self.phone,
-                self.id + self.phone + request,
-                source=self.cancel_slot,
-                principal=self.principal,
-            )
-            self.cancel_question = self.cancel_ref = None
-            self.cancel_ok = False
-        else:
-            return {"error": "UNKNOWN_TOOL"}
-        if "receipt" in result:
-            receipt = result["receipt"]
-            self.known_slots[receipt["reference"]] = receipt["slot_id"]
-            if receipt["status"] == "Cancelled":
-                self.offered.pop(receipt["slot_id"], None)
-            self.last_result[request] = (name, dict(arguments), result)
-        return result
+                receipt = result["receipt"]
+                with self._lock:
+                    if name in {"book_appointment", "reschedule_appointment"}:
+                        self.additional = False
+                    self.known_slots[receipt["reference"]] = receipt["slot_id"]
+                    if receipt["status"] == "Cancelled":
+                        self.offered.pop(receipt["slot_id"], None)
+                    self.last_result[request] = (name, dict(arguments), result)
+            return result
+        finally:
+            with self._lock:
+                self._inflight.pop(request, None)
+                inflight_ev.set()

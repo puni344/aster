@@ -70,19 +70,34 @@ def _load_migrations(migrations_dir: Path = MIGRATIONS_DIR) -> list[tuple[int, s
     return sorted(files, key=lambda item: item[0])
 
 
-def run_pg_migrations(conn: psycopg.Connection, migrations_dir: Path = MIGRATIONS_DIR) -> int:
-    """Apply versioned SQL migrations cleanly under advisory lock."""
+def run_pg_migrations(
+    conn: psycopg.Connection,
+    migrations_dir: Path = MIGRATIONS_DIR,
+    *,
+    migration_statement_timeout_ms: int = 30000,
+    migration_lock_timeout_ms: int = 15000,
+) -> int:
+    """Apply versioned SQL migrations cleanly under advisory lock with isolated timeout."""
     migrations = _load_migrations(migrations_dir)
-    prev_timeout = None
+    prev_timeout: str | None = None
+    prev_lock_timeout: str | None = None
     lock_held = False
     try:
         with conn.cursor() as cur:
             cur.execute("SHOW statement_timeout")
             row = cur.fetchone()
-            cur_st = row[0] if isinstance(row, tuple) else row["statement_timeout"]
-            if cur_st and cur_st != "0":
-                prev_timeout = cur_st
-                cur.execute("SELECT set_config('statement_timeout', '30000', false)")
+            prev_timeout = row[0] if isinstance(row, tuple) else row["statement_timeout"]
+            cur.execute("SHOW lock_timeout")
+            lrow = cur.fetchone()
+            prev_lock_timeout = lrow[0] if isinstance(lrow, tuple) else lrow["lock_timeout"]
+            cur.execute(
+                "SELECT set_config('statement_timeout', %s, false)",
+                (str(int(migration_statement_timeout_ms)),),
+            )
+            cur.execute(
+                "SELECT set_config('lock_timeout', %s, false)",
+                (str(int(migration_lock_timeout_ms)),),
+            )
             cur.execute("SELECT pg_advisory_lock(%s)", (MIGRATION_LOCK_KEY,))
             lock_held = True
             conn.commit()
@@ -132,6 +147,11 @@ def run_pg_migrations(conn: psycopg.Connection, migrations_dir: Path = MIGRATION
             with suppress(psycopg.Error):
                 with conn.cursor() as cur:
                     cur.execute("SELECT pg_advisory_unlock(%s)", (MIGRATION_LOCK_KEY,))
+                conn.commit()
+        if prev_lock_timeout is not None:
+            with suppress(psycopg.Error):
+                with conn.cursor() as cur:
+                    cur.execute("SELECT set_config('lock_timeout', %s, false)", (prev_lock_timeout,))
                 conn.commit()
         if prev_timeout is not None:
             with suppress(psycopg.Error):
@@ -292,7 +312,9 @@ class PostgresClinicBackend:
                 rows,
             )
 
-    def fetch_snapshot_rows(self, day, now_iso: str) -> dict[str, Any]:
+    def fetch_snapshot_rows(
+        self, day, now_iso: str, *, owner_principal: str | None = None
+    ) -> dict[str, Any]:
         now_dt = datetime.fromisoformat(now_iso)
         day_start = datetime.combine(day, time(0, 0), ZONE)
         day_end = day_start + timedelta(days=1)
@@ -321,16 +343,37 @@ class PostgresClinicBackend:
                     {"id": r["id"], "start": _iso_ist(r["start"]), "status": r["status"]}
                     for r in cur.fetchall()
                 ]
-            cur.execute(VISITS + " ORDER BY s.start ASC, a.created ASC")
+            if owner_principal is not None:
+                cur.execute(
+                    VISITS + " WHERE a.owner_principal = %s ORDER BY s.start ASC, a.created ASC",
+                    (owner_principal,),
+                )
+            else:
+                cur.execute(VISITS + " ORDER BY s.start ASC, a.created ASC")
             visits = [_mask_pg_visit(r) for r in cur.fetchall()]
-            cur.execute("SELECT COALESCE(MAX(id), 0) AS rev FROM events")
+            cur.execute(
+                """
+                SELECT COALESCE(
+                    MAX(id) FILTER (WHERE visible_after_xid < pg_snapshot_xmin(pg_current_snapshot())),
+                    0
+                ) AS rev
+                FROM events
+                """
+            )
             revision = int(cur.fetchone()["rev"])
         return {"doctors": doctors, "appointments": visits, "revision": revision}
 
     def changes(self, after: int) -> list[dict[str, Any]]:
         with self._connection() as conn, conn.cursor() as cur:
             cur.execute(
-                "SELECT id, reference, status, created FROM events WHERE id > %s ORDER BY id ASC LIMIT 100",
+                """
+                SELECT id, reference, status, created
+                FROM events
+                WHERE id > %s
+                  AND visible_after_xid < pg_snapshot_xmin(pg_current_snapshot())
+                ORDER BY id ASC
+                LIMIT 100
+                """,
                 (after,),
             )
             return [
@@ -342,6 +385,36 @@ class PostgresClinicBackend:
                 }
                 for r in cur.fetchall()
             ]
+
+    def changes_for_principal(
+        self, after: int, owner_principal: str
+    ) -> tuple[list[dict[str, Any]], int]:
+        with self._connection() as conn, conn.cursor() as cur:
+            cur.execute(
+                """
+                SELECT e.id, e.reference, e.status, e.created, a.owner_principal AS _owner
+                FROM events e
+                LEFT JOIN appointments a ON a.reference = e.reference
+                WHERE e.id > %s
+                  AND e.visible_after_xid < pg_snapshot_xmin(pg_current_snapshot())
+                ORDER BY e.id ASC
+                LIMIT 100
+                """,
+                (after,),
+            )
+            rows = cur.fetchall()
+            cursor = int(rows[-1]["id"]) if rows else after
+            filtered = [
+                {
+                    "id": int(r["id"]),
+                    "reference": r["reference"],
+                    "status": r["status"],
+                    "created": _iso_ist(r["created"]),
+                }
+                for r in rows
+                if r["_owner"] == owner_principal
+            ]
+            return filtered, cursor
 
     def receipt(
         self, reference: str, phone: str, *, owner_principal: str | None = None
@@ -531,6 +604,15 @@ class PostgresClinicBackend:
             result = {"receipt": receipt}
             cur.execute(
                 "INSERT INTO requests(id, result) VALUES (%s, %s::jsonb)",
-                (request, json.dumps({**result, "signature": signature})),
+                (
+                    request,
+                    json.dumps(
+                        {
+                            **result,
+                            "signature": signature,
+                            "owner_principal": owner_principal,
+                        }
+                    ),
+                ),
             )
             return result
