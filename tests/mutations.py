@@ -107,6 +107,49 @@ CASES = [
         "hooks = []",
         "test_a2_voice_lifecycle.py::test_call_lifecycle_fsm_generations_reconnect_and_idempotent_cleanup",
     ),
+    # A3 Applied AI Safety & Policy Boundary Mutations
+    (
+        "a3 extra arg schema bypass",
+        "session.py",
+        "or not arguments.keys() <= fields[name]",
+        "or False",
+        "test_a3_ai_eval.py::test_a3_adversarial_schema_and_auth_enforcement",
+    ),
+    (
+        "a3 enforced auth fallback bypass",
+        "session.py",
+        'and getattr(self.clinic, "auth_mode", None) == "enforced"',
+        "and False",
+        "test_a3_ai_eval.py::test_a3_adversarial_schema_and_auth_enforcement",
+    ),
+    (
+        "a3 expired token allowed midcall",
+        "session.py",
+        "if self.principal is not None and self.principal.is_expired():",
+        "if False:",
+        "test_a3_ai_eval.py::test_a3_adversarial_schema_and_auth_enforcement",
+    ),
+    (
+        "a3 spoken identity duplicate bypass",
+        "voice.py",
+        "if not frame.text.strip() or key in self.final_frames:",
+        "if not frame.text.strip():",
+        "test_a2_voice_lifecycle.py::test_barge_in_interruption_clears_consent_and_rejects_stale_turn",
+    ),
+    (
+        "a3 interrupted readback bypass",
+        "session.py",
+        "        self.agreed = None\n        self.cancel_ok = False\n        self.challenge = None\n        if interrupted:\n            return",
+        "        self.agreed = None\n        self.cancel_ok = False\n        self.challenge = None\n        if False:\n            return",
+        "test_conversations.py",
+    ),
+    (
+        "a3 cancel visit reference mismatch",
+        "session.py",
+        'ref != self.cancel_ref\n                        or visit["slot_id"] != self.cancel_slot\n                        or not self.cancel_ok',
+        "not self.cancel_ok",
+        "test_reschedule.py::test_changed_visit_invalidates_cancellation_consent",
+    ),
 ]
 
 
@@ -114,7 +157,7 @@ def main():
     failures = 0
     with TemporaryDirectory() as folder:
         root = Path(folder)
-        for directory in ["backend", "tests"]:
+        for directory in ["backend", "tests", "evals"]:
             shutil.copytree(
                 ROOT / directory,
                 root / directory,

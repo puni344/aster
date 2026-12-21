@@ -441,7 +441,12 @@ def test_offline_realtime_webrtc_pcm_and_identity_pipeline(tmp_path, monkeypatch
 
         self._client = type("OfflineGenAIClient", (), {"aio": type("Aio", (), {"aclose": _aclose})()})()
 
+    async def _empty_stream(self, _ctx):
+        if False:
+            yield None
+
     monkeypatch.setattr(GoogleLLMService, "create_client", _offline_google_client)
+    monkeypatch.setattr(GoogleLLMService, "_stream_response", _empty_stream)
 
     clinic = Clinic(tmp_path / "rt_offline.sqlite")
     tel = VoiceTelemetry()
@@ -540,7 +545,12 @@ def test_repeated_session_resource_cleanup_campaign(tmp_path, monkeypatch):
 
         self._client = type("OfflineGenAIClient", (), {"aio": type("Aio", (), {"aclose": _aclose})()})()
 
+    async def _empty_stream(self, _ctx):
+        if False:
+            yield None
+
     monkeypatch.setattr(GoogleLLMService, "create_client", _offline_google_client)
+    monkeypatch.setattr(GoogleLLMService, "_stream_response", _empty_stream)
 
     clinic = Clinic(tmp_path / "cycles.sqlite")
     tel = VoiceTelemetry()
