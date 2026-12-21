@@ -1,10 +1,13 @@
 """A fresh pipeline and conversation authority for every peer connection."""
 
 import asyncio
+import atexit
+import contextvars
 import os
 import sqlite3
 import time
-from collections import deque
+from collections import OrderedDict, deque
+from concurrent.futures import ThreadPoolExecutor
 
 from pipecat.adapters.llm.schemas.function_schema import FunctionSchema
 from pipecat.adapters.llm.schemas.tools_schema import ToolsSchema
@@ -40,7 +43,18 @@ from pipecat.workers.runner import WorkerRunner
 from .clinic import clinic_now
 from .lifecycle import CallState, VoiceTelemetry, VoiceTimeouts
 from .session import Conversation
-from .store import StorageUnavailableError
+from .store import (
+    OUTCOME_DEFINITIVE_ROLLBACK,
+    OUTCOME_DEFINITIVE_SUCCESS,
+    OUTCOME_UNKNOWN,
+    StorageUnavailableError,
+)
+
+_INFERENCE_ORIGIN: contextvars.ContextVar[tuple[int, int] | None] = contextvars.ContextVar(
+    "_aster_inference_origin", default=None
+)
+_FALLBACK_DB_EXECUTOR = ThreadPoolExecutor(max_workers=8, thread_name_prefix="aster-db-fallback")
+atexit.register(_FALLBACK_DB_EXECUTOR.shutdown, wait=False)
 
 PROMPT = """You are Aster Clinic's AI receptionist. Schedule only. For urgent medical issues direct callers to local emergency assistance. Be warm, concise, ask one question at a time.
 Always check availability before offering times. Offer at most three. Use doctor, date and time in speech, never slot IDs. Book only the slot the caller selected. When a tool returns CONFIRM_SLOT, ask the supplied question verbatim as your whole reply, wait for an explicit yes and call the tool again using the same visit. Never infer success. Report only tool results.
@@ -205,11 +219,21 @@ def build_call(
     session=None,
     telemetry: VoiceTelemetry | None = None,
     timeouts: VoiceTimeouts | None = None,
+    registry=None,
 ):
     telemetry = telemetry or VoiceTelemetry()
     timeouts = timeouts or VoiceTimeouts.from_env()
     sid = session.session_id if session is not None else None
-    state = Conversation(clinic, principal=principal)
+    conv_id = session.conversation_id if session is not None else None
+    gen = session.generation if session is not None else 1
+    state = Conversation(
+        clinic,
+        principal=principal,
+        session_id=conv_id,
+        session_generation=gen,
+    )
+    if session is not None:
+        session._conversation = state  # enables same-session reconnect generation sync
     transport = SmallWebRTCTransport(
         peer, TransportParams(audio_in_enabled=True, audio_out_enabled=True)
     )
@@ -240,6 +264,41 @@ def build_call(
         ),
     )
 
+    # Server-controlled mapping from tool_call_id -> originating (turn_id, session_generation).
+    # Populated when LLM inference starts / proposes calls so interrupted turn N callbacks
+    # cannot inherit turn N+1 confirmations on late arrival.
+    inference_origins: OrderedDict[str, tuple[int, int]] = OrderedDict()
+
+    def _record_origin(call_id: str, turn_id: int, sess_gen: int) -> None:
+        if call_id not in inference_origins:
+            inference_origins[call_id] = (turn_id, sess_gen)
+            while len(inference_origins) > 512:
+                inference_origins.popitem(last=False)
+
+    orig_process_context = llm._process_context
+    orig_run_function_calls = llm.run_function_calls
+
+    async def tracked_process_context(ctx):
+        origin = (state.snapshot_turn_id(), state.snapshot_session_generation())
+        tok = _INFERENCE_ORIGIN.set(origin)
+        try:
+            return await orig_process_context(ctx)
+        finally:
+            _INFERENCE_ORIGIN.reset(tok)
+
+    async def tracked_run_function_calls(function_calls):
+        origin = _INFERENCE_ORIGIN.get()
+        if origin is None:
+            origin = (state.snapshot_turn_id(), state.snapshot_session_generation())
+        for fc in function_calls:
+            cid = getattr(fc, "tool_call_id", None)
+            if isinstance(cid, str) and cid:
+                _record_origin(cid, origin[0], origin[1])
+        return await orig_run_function_calls(function_calls)
+
+    llm._process_context = tracked_process_context  # type: ignore[method-assign]
+    llm.run_function_calls = tracked_run_function_calls  # type: ignore[method-assign]
+
     async def identity_changed(masked):
         await worker.rtvi.send_server_message({"type": "identity", "masked": masked})
 
@@ -264,26 +323,44 @@ def build_call(
         session.add_cleanup(state.close)
         session.add_cleanup(worker.cancel)
 
+    async def _run_db_bounded(fn, *args, **kwargs):
+        if registry is not None:
+            return await registry.run_db(fn, *args, timeout=timeouts.db_tool_secs, **kwargs)
+        loop = asyncio.get_running_loop()
+        fut = loop.run_in_executor(_FALLBACK_DB_EXECUTOR, lambda: fn(*args, **kwargs))
+        return await asyncio.wait_for(asyncio.shield(fut), timeout=timeouts.db_tool_secs)
+
     async def invoke(params):
         if state.is_closed() or (session is not None and session.is_terminal):
             telemetry.record("callback.stale_rejected", session_id=sid, detail={"tool": params.function_name})
             return
         started_mono = time.monotonic()
-        captured_turn_id = state.snapshot_turn_id()
+        active_origin = _INFERENCE_ORIGIN.get()
+        if isinstance(params.tool_call_id, str) and params.tool_call_id in inference_origins:
+            captured_turn_id, captured_gen = inference_origins[params.tool_call_id]
+        elif active_origin is not None:
+            captured_turn_id, captured_gen = active_origin
+            if isinstance(params.tool_call_id, str) and params.tool_call_id:
+                _record_origin(params.tool_call_id, captured_turn_id, captured_gen)
+        else:
+            captured_turn_id = state.snapshot_turn_id()
+            captured_gen = state.snapshot_session_generation()
+
         await worker.rtvi.send_server_message({"type": "tool-start"})
         try:
-            result = await asyncio.wait_for(
-                asyncio.to_thread(
-                    state.invoke,
-                    params.function_name,
-                    params.arguments,
-                    params.tool_call_id,
-                    expected_turn_id=captured_turn_id,
-                ),
-                timeout=timeouts.db_tool_secs,
+            result = await _run_db_bounded(
+                state.invoke,
+                params.function_name,
+                params.arguments,
+                params.tool_call_id,
+                expected_turn_id=captured_turn_id,
+                expected_session_generation=captured_gen,
             )
         except asyncio.CancelledError:
             telemetry.record("tool.await_cancelled", session_id=sid, turn_id=captured_turn_id)
+            reconciled = state.timeout_outcome(params.tool_call_id)
+            if reconciled.get("outcome_status") == OUTCOME_DEFINITIVE_SUCCESS:
+                telemetry.record("tool.reconciled_after_cancel", session_id=sid, turn_id=captured_turn_id)
             raise
         except TimeoutError:
             telemetry.record(
@@ -293,22 +370,33 @@ def build_call(
                 duration_ms=(time.monotonic() - started_mono) * 1000.0,
                 detail={"tool": params.function_name},
             )
-            result = {
-                "error": "CLINIC_UNAVAILABLE",
-                "instruction": "The clinic desk timed out verifying that request. Check the desk before retrying.",
-            }
-        except (sqlite3.Error, StorageUnavailableError):
+            result = state.timeout_outcome(params.tool_call_id)
+        except (sqlite3.Error, StorageUnavailableError) as exc:
             telemetry.record(
                 "tool.storage_error",
                 session_id=sid,
                 turn_id=captured_turn_id,
                 duration_ms=(time.monotonic() - started_mono) * 1000.0,
-                detail={"tool": params.function_name},
+                detail={"tool": params.function_name, "code": getattr(exc, "code", type(exc).__name__)},
             )
-            result = {
-                "error": "CLINIC_UNAVAILABLE",
-                "instruction": "Tell the caller that the operation could not be verified. Check the desk before retrying.",
-            }
+            if getattr(exc, "code", None) in {"POOL_TIMEOUT", "MISSING_DSN", "STORE_CLOSED"}:
+                result = {
+                    "error": "CLINIC_UNAVAILABLE",
+                    "outcome_status": OUTCOME_DEFINITIVE_ROLLBACK,
+                    "instruction": "The clinic ledger was unavailable before changing any appointment. Try again shortly.",
+                }
+            else:
+                reconciled = state.timeout_outcome(params.tool_call_id)
+                if "receipt" in reconciled or reconciled.get("outcome_status") == OUTCOME_UNKNOWN:
+                    result = reconciled
+                else:
+                    result = {
+                        "error": "CLINIC_UNAVAILABLE",
+                        "outcome_status": OUTCOME_UNKNOWN
+                        if params.function_name in {"book_appointment", "reschedule_appointment", "cancel_appointment"}
+                        else OUTCOME_DEFINITIVE_ROLLBACK,
+                        "instruction": "Tell the caller that the operation could not be verified. Check the desk before retrying.",
+                    }
         elapsed_ms = (time.monotonic() - started_mono) * 1000.0
         outcome = result.get("error", "ok")
         telemetry.record(

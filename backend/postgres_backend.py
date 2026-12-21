@@ -351,15 +351,7 @@ class PostgresClinicBackend:
             else:
                 cur.execute(VISITS + " ORDER BY s.start ASC, a.created ASC")
             visits = [_mask_pg_visit(r) for r in cur.fetchall()]
-            cur.execute(
-                """
-                SELECT COALESCE(
-                    MAX(id) FILTER (WHERE visible_after_xid < pg_snapshot_xmin(pg_current_snapshot())),
-                    0
-                ) AS rev
-                FROM events
-                """
-            )
+            cur.execute("SELECT COALESCE(MAX(id), 0) AS rev FROM events")
             revision = int(cur.fetchone()["rev"])
         return {"doctors": doctors, "appointments": visits, "revision": revision}
 
@@ -370,7 +362,6 @@ class PostgresClinicBackend:
                 SELECT id, reference, status, created
                 FROM events
                 WHERE id > %s
-                  AND visible_after_xid < pg_snapshot_xmin(pg_current_snapshot())
                 ORDER BY id ASC
                 LIMIT 100
                 """,
@@ -396,7 +387,6 @@ class PostgresClinicBackend:
                 FROM events e
                 LEFT JOIN appointments a ON a.reference = e.reference
                 WHERE e.id > %s
-                  AND e.visible_after_xid < pg_snapshot_xmin(pg_current_snapshot())
                 ORDER BY e.id ASC
                 LIMIT 100
                 """,
@@ -421,6 +411,15 @@ class PostgresClinicBackend:
     ) -> dict[str, Any] | None:
         with self._connection() as conn, conn.cursor() as cur:
             return _latest_pg_receipt(cur, reference, phone, owner_principal=owner_principal)
+
+    def lookup_request(self, request: str) -> dict[str, Any] | None:
+        with self._connection() as conn, conn.cursor() as cur:
+            cur.execute("SELECT result FROM requests WHERE id = %s", (request,))
+            row = cur.fetchone()
+            if not row:
+                return None
+            saved = row["result"]
+            return json.loads(saved) if isinstance(saved, str) else dict(saved)
 
     def owned(
         self, phone: str, now_iso: str, *, owner_principal: str | None = None
@@ -585,34 +584,54 @@ class PostgresClinicBackend:
             else:
                 raise ValueError("Unknown appointment action")
 
-            if changed:
-                cur.execute(
-                    "INSERT INTO events(reference, status, created) VALUES (%s, %s, %s)",
-                    (
-                        ref,
-                        "Rescheduled"
-                        if previous_start
-                        else "Cancelled"
-                        if action == "cancel"
-                        else "Confirmed",
-                        now_dt,
-                    ),
-                )
             receipt = _latest_pg_receipt(cur, ref, phone, owner_principal=owner_principal)
             if previous_start:
                 receipt["previous_start"] = previous_start
             result = {"receipt": receipt}
-            cur.execute(
-                "INSERT INTO requests(id, result) VALUES (%s, %s::jsonb)",
-                (
-                    request,
-                    json.dumps(
-                        {
-                            **result,
-                            "signature": signature,
-                            "owner_principal": owner_principal,
-                        }
+            if changed:
+                ev_status = (
+                    "Rescheduled"
+                    if previous_start
+                    else "Cancelled"
+                    if action == "cancel"
+                    else "Confirmed"
+                )
+                payload_json = json.dumps(
+                    {
+                        **result,
+                        "signature": signature,
+                        "owner_principal": owner_principal,
+                    }
+                )
+                cur.execute(
+                    """
+                    WITH ev AS (
+                        INSERT INTO events(reference, status, created)
+                        VALUES (%s, %s, %s)
+                        RETURNING id
                     ),
-                ),
-            )
+                    req AS (
+                        INSERT INTO requests(id, result)
+                        SELECT %s, jsonb_set(%s::jsonb, '{receipt,revision}', to_jsonb(ev.id))
+                        FROM ev
+                    )
+                    SELECT id AS rev FROM ev
+                    """,
+                    (ref, ev_status, now_dt, request, payload_json),
+                )
+                receipt["revision"] = int(cur.fetchone()["rev"])
+            else:
+                cur.execute(
+                    "INSERT INTO requests(id, result) VALUES (%s, %s::jsonb)",
+                    (
+                        request,
+                        json.dumps(
+                            {
+                                **result,
+                                "signature": signature,
+                                "owner_principal": owner_principal,
+                            }
+                        ),
+                    ),
+                )
             return result

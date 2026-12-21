@@ -39,12 +39,12 @@ PG_URL = get_pg_test_url()
 # ---------------------------------------------------------------------------
 @pytest.mark.skipif(not PG_URL, reason="ASTER_PG_TEST_URL / TEST_DATABASE_URL not set")
 def test_pg_migration_timeout_isolation_and_failed_migration_recovery(tmp_path):
-    # Copy real migrations and add a 004 migration exceeding runtime 25ms timeout
+    # Copy real migrations and add a 005 migration exceeding runtime 25ms timeout
     mig_dir = tmp_path / "migs"
     mig_dir.mkdir()
     for p in sorted(MIGRATIONS_DIR.glob("*.sql")):
         (mig_dir / p.name).write_text(p.read_text(encoding="utf-8"), encoding="utf-8")
-    (mig_dir / "004_slow_ddl.sql").write_text(
+    (mig_dir / "005_slow_ddl.sql").write_text(
         "SELECT pg_sleep(0.08);\nCREATE TABLE IF NOT EXISTS migration_probe (id INTEGER PRIMARY KEY);\n",
         encoding="utf-8",
     )
@@ -78,7 +78,7 @@ def test_pg_migration_timeout_isolation_and_failed_migration_recovery(tmp_path):
     bad_dir.mkdir()
     for p in sorted(MIGRATIONS_DIR.glob("*.sql")):
         (bad_dir / p.name).write_text(p.read_text(encoding="utf-8"), encoding="utf-8")
-    (bad_dir / "004_fail.sql").write_text(
+    (bad_dir / "005_fail.sql").write_text(
         "CREATE TABLE should_rollback (id INTEGER PRIMARY KEY);\nSELECT 1 / 0;\n",
         encoding="utf-8",
     )
@@ -96,14 +96,14 @@ def test_pg_migration_timeout_isolation_and_failed_migration_recovery(tmp_path):
             broken.init()
         with psycopg.connect(dsn, autocommit=True) as conn:
             ver = conn.execute("SELECT MAX(version) FROM schema_migrations").fetchone()[0]
-            assert ver == 3
+            assert ver == 4
             exists = conn.execute("SELECT to_regclass('public.should_rollback')").fetchone()[0]
             assert exists is None
             assert conn.execute("SELECT pg_try_advisory_lock(%s)", (MIGRATION_LOCK_KEY,)).fetchone()[0] is True
             conn.execute("SELECT pg_advisory_unlock(%s)", (MIGRATION_LOCK_KEY,))
 
-        # Fix migration 004 and re-initialize against the same database
-        (bad_dir / "004_fail.sql").write_text(
+        # Fix migration 005 and re-initialize against the same database
+        (bad_dir / "005_fail.sql").write_text(
             "CREATE TABLE IF NOT EXISTS should_rollback (id INTEGER PRIMARY KEY);\n",
             encoding="utf-8",
         )
@@ -117,7 +117,7 @@ def test_pg_migration_timeout_isolation_and_failed_migration_recovery(tmp_path):
         )
         repaired.init()
         try:
-            assert repaired.health_check()["schema_version"] == 4
+            assert repaired.health_check()["schema_version"] == 5
             assert verify_postgres_persisted_state(dsn)["ok"] is True
         finally:
             repaired.close()
@@ -315,7 +315,7 @@ def test_principal_scoped_idempotency_and_enforced_http_sse_signaling_privacy(tm
 
 
 # ---------------------------------------------------------------------------
-# 5. PostgreSQL SSE out-of-order commit watermark & rollback safety
+# 5. PostgreSQL SSE commit-ordered publication & rollback safety
 # ---------------------------------------------------------------------------
 @pytest.mark.skipif(not PG_URL, reason="ASTER_PG_TEST_URL / TEST_DATABASE_URL not set")
 def test_pg_sse_out_of_order_commit_and_rollback_never_miss_events():
@@ -323,8 +323,8 @@ def test_pg_sse_out_of_order_commit_and_rollback_never_miss_events():
         clinic = Clinic(backend=PostgresClinicBackend(dsn, DOCTORS, min_size=1, max_size=4), auth_mode="phone_confirmation_only")
         try:
             slots = clinic.available("asha", date="tomorrow")["slots"]
-            with psycopg.connect(dsn, autocommit=False) as conn_a, psycopg.connect(dsn, autocommit=False) as conn_b:
-                # Tx A inserts appointment A + event A (gets earlier id=1) and stays UNCOMMITTED
+            with psycopg.connect(dsn, autocommit=False) as conn_a:
+                # Tx A inserts appointment A + event A (gets id_a) and stays UNCOMMITTED
                 conn_a.execute(
                     "INSERT INTO appointments(reference, slot_id, phone, status, created) "
                     "VALUES('AS-TXA1', %s, '+919811111111', 'Confirmed', '2028-02-29T09:00:00+05:30')",
@@ -335,34 +335,50 @@ def test_pg_sse_out_of_order_commit_and_rollback_never_miss_events():
                     "VALUES('AS-TXA1', 'Confirmed', '2028-02-29T09:00:00+05:30') RETURNING id"
                 ).fetchone()[0]
 
-                # Tx B inserts appointment B + event B (gets later id=2) and COMMITS FIRST
-                conn_b.execute(
-                    "INSERT INTO appointments(reference, slot_id, phone, status, created) "
-                    "VALUES('AS-TXB2', %s, '+919822222222', 'Confirmed', '2028-02-29T09:00:00+05:30')",
-                    (slots[1]["slot_id"],),
-                )
-                id_b = conn_b.execute(
-                    "INSERT INTO events(reference, status, created) "
-                    "VALUES('AS-TXB2', 'Confirmed', '2028-02-29T09:00:00+05:30') RETURNING id"
-                ).fetchone()[0]
-                conn_b.commit()
-                assert id_a < id_b
+                # Concurrent Tx B on separate thread attempts to insert & commit B:
+                # strict commit-ordered lock prevents B from committing id_b ahead of A
+                b_started = threading.Event()
+                b_committed = threading.Event()
+                b_id: list[int] = []
 
-                # Consumer polls while Tx A is still uncommitted: watermark MUST hold back id_b so cursor doesn't skip id_a
-                assert clinic.changes(0) == []
-                snap_while_open = clinic.snapshot(date.fromisoformat(slots[0]["start"][:10]))
-                assert snap_while_open["revision"] == 0
+                def run_tx_b():
+                    with psycopg.connect(dsn, autocommit=False) as conn_b:
+                        conn_b.execute(
+                            "INSERT INTO appointments(reference, slot_id, phone, status, created) "
+                            "VALUES('AS-TXB2', %s, '+919822222222', 'Confirmed', '2028-02-29T09:00:00+05:30')",
+                            (slots[1]["slot_id"],),
+                        )
+                        b_started.set()
+                        eid = conn_b.execute(
+                            "INSERT INTO events(reference, status, created) "
+                            "VALUES('AS-TXB2', 'Confirmed', '2028-02-29T09:00:00+05:30') RETURNING id"
+                        ).fetchone()[0]
+                        conn_b.commit()
+                        b_id.append(eid)
+                        b_committed.set()
 
-                # Now Tx A commits! Both events become visible in strict order [id_a, id_b]
-                conn_a.commit()
+                with ThreadPoolExecutor(max_workers=1) as pool:
+                    fut_b = pool.submit(run_tx_b)
+                    assert b_started.wait(timeout=5)
+                    # While Tx A holds commit lock, consumer NEVER sees an advanced cursor or partial B event
+                    assert clinic.changes(0) == []
+                    snap_while_open = clinic.snapshot(date.fromisoformat(slots[0]["start"][:10]))
+                    assert snap_while_open["revision"] == 0
+                    assert not b_committed.is_set()
+
+                    # Now Tx A commits; Tx B completes immediately afterward with id_b > id_a
+                    conn_a.commit()
+                    fut_b.result(timeout=10)
+                    assert b_committed.is_set() and b_id[0] > id_a
+
                 ev_after_commit = clinic.changes(0)
-                assert [e["id"] for e in ev_after_commit] == [id_a, id_b]
+                assert [e["id"] for e in ev_after_commit] == [id_a, b_id[0]]
                 assert [e["reference"] for e in ev_after_commit] == ["AS-TXA1", "AS-TXB2"]
 
                 # Reconnection from Last-Event-ID = id_a yields only id_b
-                assert [e["id"] for e in clinic.changes(id_a)] == [id_b]
+                assert [e["id"] for e in clinic.changes(id_a)] == [b_id[0]]
 
-                # Now test rollback case: Tx C opens id_c, Tx D commits id_d, Tx C rolls back -> id_d unblocks cleanly
+                # Rollback test: Tx C allocates id_c, concurrent Tx D waits and commits ONLY after C rolls back
                 conn_a.execute(
                     "INSERT INTO appointments(reference, slot_id, phone, status, created) "
                     "VALUES('AS-ROLLBACK', %s, '+919833333333', 'Confirmed', '2028-02-29T09:00:00+05:30')",
@@ -372,12 +388,21 @@ def test_pg_sse_out_of_order_commit_and_rollback_never_miss_events():
                     "INSERT INTO events(reference, status, created) "
                     "VALUES('AS-ROLLBACK', 'Confirmed', '2028-02-29T09:00:00+05:30') RETURNING id"
                 ).fetchone()[0]
-                res_d = clinic.mutate("book", clinic.available("arjun", date="tomorrow")["slots"][0]["slot_id"], "+919844444444", "req-d")
-                assert "receipt" in res_d
-                assert clinic.changes(id_b) == []  # held until Tx C resolves
+                arjun_slot = clinic.available("arjun", date="tomorrow")["slots"][0]["slot_id"]
+                d_results: list[dict] = []
 
-                conn_a.rollback()
-                ev_after_abort = clinic.changes(id_b)
+                def run_tx_d():
+                    d_results.append(clinic.mutate("book", arjun_slot, "+919844444444", "req-d"))
+
+                with ThreadPoolExecutor(max_workers=1) as pool:
+                    fut_d = pool.submit(run_tx_d)
+                    assert clinic.changes(b_id[0]) == []
+                    conn_a.rollback()
+                    fut_d.result(timeout=10)
+
+                res_d = d_results[0]
+                assert "receipt" in res_d
+                ev_after_abort = clinic.changes(b_id[0])
                 assert [e["reference"] for e in ev_after_abort] == [res_d["receipt"]["reference"]]
                 assert ev_after_abort[0]["id"] > id_c
         finally:

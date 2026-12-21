@@ -224,6 +224,11 @@ class SqliteClinicBackend:
                 db, reference, phone, owner_principal=owner_principal
             )
 
+    def lookup_request(self, request: str) -> dict[str, Any] | None:
+        with self._tx() as db:
+            row = db.execute("SELECT result FROM requests WHERE id=?", (request,)).fetchone()
+            return json.loads(row[0]) if row else None
+
     def owned(
         self, phone: str, now_iso: str, *, owner_principal: str | None = None
     ) -> list[dict[str, Any]]:

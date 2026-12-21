@@ -54,8 +54,8 @@ CASES = [
     (
         "stale turn rejection",
         "session.py",
-        'if expected_turn_id is not None and expected_turn_id != self.turn_id:\n                        return {\n                            "error": "STALE_TURN",',
-        'if False:\n                        return {\n                            "error": "STALE_TURN",',
+        '                    if (\n                        expected_session_generation is not None\n                        and expected_session_generation != self.session_generation\n                    ) or (expected_turn_id is not None and expected_turn_id != self.turn_id):\n                        return {\n                            "error": "STALE_TURN",',
+        '                    if False:\n                        return {\n                            "error": "STALE_TURN",',
         "test_a2_voice_lifecycle.py::test_barge_in_interruption_clears_consent_and_rejects_stale_turn",
     ),
     (
@@ -88,10 +88,17 @@ CASES = [
     ),
     (
         "storage error masked as success",
-        "voice.py",
-        '"error": "CLINIC_UNAVAILABLE",\n                "instruction": "Tell the caller that the operation could not be verified.',
-        '"receipt": {"reference": "FAKE-OK"},\n                "instruction": "Tell the caller that the operation could not be verified.',
+        "session.py",
+        '            return {\n                "error": "CLINIC_UNAVAILABLE",\n                "outcome_status": OUTCOME_UNKNOWN,\n                "reconcile_key": storage_req,',
+        '            return {\n                "receipt": {"reference": "FAKE-OK"},\n                "outcome_status": OUTCOME_UNKNOWN,\n                "reconcile_key": storage_req,',
         "test_a2_voice_lifecycle.py::test_offline_webrtc_pipeline_db_timeout_tts_error_and_delayed_callback",
+    ),
+    (
+        "originating turn binding bypass",
+        "voice.py",
+        "        if isinstance(params.tool_call_id, str) and params.tool_call_id in inference_origins:\n            captured_turn_id, captured_gen = inference_origins[params.tool_call_id]",
+        "        if False:\n            captured_turn_id, captured_gen = inference_origins[params.tool_call_id]",
+        "test_a2_1_hardening.py::test_delayed_turn_n_callback_cannot_inherit_turn_n_plus_1_authorization",
     ),
     (
         "session cleanup hook skip",

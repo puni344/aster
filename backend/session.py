@@ -1,12 +1,45 @@
 """Authority derives from adjacent completed turns in one call."""
 
 import re
+import sqlite3
 import threading
 import unicodedata
+from collections import OrderedDict
 from datetime import datetime
 from uuid import uuid4
 
 from .lifecycle import TurnPhase
+from .store import (
+    OUTCOME_DEFINITIVE_REJECTION,
+    OUTCOME_DEFINITIVE_ROLLBACK,
+    OUTCOME_DEFINITIVE_SUCCESS,
+    OUTCOME_UNKNOWN,
+    StorageUnavailableError,
+)
+
+MAX_SESSION_CACHE = 256
+
+
+def _bounded_set(cache: OrderedDict, key, value, *, maxlen: int = MAX_SESSION_CACHE) -> None:
+    if key in cache:
+        cache.move_to_end(key)
+    cache[key] = value
+    while len(cache) > maxlen:
+        cache.popitem(last=False)
+
+
+def classify_tool_outcome(result: dict | None) -> str:
+    """Classify a synchronous tool result without misreporting unknowns."""
+    if not isinstance(result, dict):
+        return OUTCOME_DEFINITIVE_REJECTION
+    explicit = result.get("outcome_status")
+    if explicit:
+        return str(explicit)
+    if "receipt" in result:
+        return OUTCOME_DEFINITIVE_SUCCESS
+    if result.get("error") == "CLINIC_UNAVAILABLE":
+        return OUTCOME_UNKNOWN
+    return OUTCOME_DEFINITIVE_REJECTION
 
 WORDS = dict(
     zip(
@@ -144,22 +177,25 @@ def number(text):
 
 
 class Conversation:
-    def __init__(self, clinic, *, principal=None):
+    def __init__(self, clinic, *, principal=None, session_id: str | None = None, session_generation: int = 1):
         self.clinic = clinic
         self.principal = principal
-        self.id = uuid4().hex
+        self.id = session_id or uuid4().hex
+        self.session_generation: int = int(session_generation)
         self._lock = threading.RLock()
         self._inflight: dict[str, threading.Event] = {}
+        self._pending_mutations: OrderedDict[str, dict] = OrderedDict()
+        self._outcome_cache: OrderedDict[str, str] = OrderedDict()
         self.phone = self.pending = self.challenge = self.cancel_ref = (
             self.cancel_question
         ) = None
         self.cancel_ok = self.closed = False
         self.cancel_slot = None
-        self.known_slots = {}
+        self.known_slots = OrderedDict()
         self.moving = self.additional = False
-        self.offered = {}
+        self.offered = OrderedDict()
         self.proposal = self.slot_question = self.agreed = None
-        self.last_result = {}
+        self.last_result = OrderedDict()
         self.turn_id: int = 0
         self.turn_phase: TurnPhase = TurnPhase.IDLE
         self.last_partial: str = ""
@@ -176,6 +212,22 @@ class Conversation:
     def snapshot_turn_id(self) -> int:
         with self._lock:
             return self.turn_id
+
+    def snapshot_session_generation(self) -> int:
+        with self._lock:
+            return self.session_generation
+
+    def bind_session_generation(self, generation: int) -> None:
+        with self._lock:
+            self.session_generation = int(generation)
+            # Renegotiation invalidates unconfirmed voice prompts, preserving committed ledger history
+            self.agreed = None
+            self.cancel_ok = False
+            self.challenge = None
+            self.proposal = None
+            self.slot_question = None
+            self.cancel_question = None
+            self.turn_id += 1
 
     def partial(self, text: str) -> None:
         with self._lock:
@@ -317,23 +369,94 @@ class Conversation:
                 "instruction": "Say the question exactly. Wait for the caller to confirm before calling again.",
             }
 
-    def reconcile(self, request: str):
-        """Reconcile a previously committed receipt for `request` directly from Clinic."""
+    def _record_pending(self, request: str, phase: str, **fields) -> None:
         with self._lock:
+            entry = self._pending_mutations.get(request) or {}
+            entry.update({"phase": phase, **fields})
+            _bounded_set(self._pending_mutations, request, entry)
+
+    def timeout_outcome(self, request: str) -> dict:
+        """Resolve or classify a timed-out / cancelled invoke without misreporting commits."""
+        with self._lock:
+            meta = dict(self._pending_mutations.get(request) or {})
             cached = self.last_result.get(request)
-            phone = self.phone
-            principal = self.principal
+            phone = meta.get("phone") or self.phone
+            principal = meta.get("principal", self.principal)
+            in_flight = request in self._inflight
+        if cached:
+            _, _, payload = cached
+            if "receipt" in payload:
+                return {"receipt": payload["receipt"], "outcome_status": OUTCOME_DEFINITIVE_SUCCESS}
+        storage_req = meta.get("storage_req")
+        if storage_req and phone and hasattr(self.clinic, "reconcile_request"):
+            try:
+                reconciled = self.clinic.reconcile_request(storage_req, phone, principal=principal)
+            except (sqlite3.Error, StorageUnavailableError):
+                reconciled = None
+            if reconciled and "receipt" in reconciled:
+                with self._lock:
+                    _bounded_set(self._outcome_cache, request, OUTCOME_DEFINITIVE_SUCCESS)
+                return {"receipt": reconciled["receipt"], "outcome_status": OUTCOME_DEFINITIVE_SUCCESS}
+        if meta.get("phase") == "EXECUTING_MUTATE" or in_flight:
+            with self._lock:
+                _bounded_set(self._outcome_cache, request, OUTCOME_UNKNOWN)
+            return {
+                "error": "CLINIC_UNAVAILABLE",
+                "outcome_status": OUTCOME_UNKNOWN,
+                "reconcile_key": storage_req,
+                "in_flight": in_flight,
+                "instruction": "The operation timed out while communicating with the clinic ledger. Do NOT say it failed or was cancelled; ask the caller to check the clinic desk before retrying.",
+            }
+        with self._lock:
+            _bounded_set(self._outcome_cache, request, OUTCOME_DEFINITIVE_ROLLBACK)
+        return {
+            "error": "CLINIC_UNAVAILABLE",
+            "outcome_status": OUTCOME_DEFINITIVE_ROLLBACK,
+            "instruction": "The clinic desk was unavailable before changing any appointment. Try again shortly.",
+        }
+
+    def last_outcome(self, request: str) -> str | None:
+        with self._lock:
+            return self._outcome_cache.get(request)
+
+    def reconcile(self, request: str):
+        """Reconcile a previously committed or in-flight request directly from Clinic."""
+        with self._lock:
+            in_flight = request in self._inflight
+            cached = self.last_result.get(request)
+            meta = dict(self._pending_mutations.get(request) or {})
+            phone = meta.get("phone") or self.phone
+            principal = meta.get("principal", self.principal)
+        if in_flight:
+            return {
+                "error": "CLINIC_UNAVAILABLE",
+                "outcome_status": OUTCOME_UNKNOWN,
+                "in_flight": True,
+                "reconcile_key": meta.get("storage_req"),
+                "instruction": "The previous operation is still running. Wait for it to finish or check the clinic desk before retrying.",
+            }
         if not cached:
+            storage_req = meta.get("storage_req")
+            if storage_req and phone and hasattr(self.clinic, "reconcile_request"):
+                return self.clinic.reconcile_request(storage_req, phone, principal=principal)
             return None
         _, _, payload = cached
         if "receipt" not in payload or not phone:
             return payload
         current = self.clinic.receipt(payload["receipt"]["reference"], phone, principal=principal)
         if current:
-            return {"receipt": current}
-        return payload
+            return {"receipt": current, "outcome_status": OUTCOME_DEFINITIVE_SUCCESS}
+        return {**payload, "outcome_status": OUTCOME_DEFINITIVE_SUCCESS}
 
-    def invoke(self, name, arguments, request, *, expected_turn_id: int | None = None):
+    def invoke(
+        self,
+        name,
+        arguments,
+        request,
+        *,
+        expected_turn_id: int | None = None,
+        expected_session_generation: int | None = None,
+    ):
         fields = {
             "check_doctor_availability": {
                 "doctor",
@@ -362,7 +485,10 @@ class Conversation:
             with self._lock:
                 if self.closed:
                     return {"error": "CALL_ENDED"}
-                if expected_turn_id is not None and expected_turn_id != self.turn_id:
+                if (
+                    expected_session_generation is not None
+                    and expected_session_generation != self.session_generation
+                ) or (expected_turn_id is not None and expected_turn_id != self.turn_id):
                     return {"error": "STALE_TURN"}
                 self.agreed = self.proposal = self.slot_question = None
                 self.turn_phase = TurnPhase.TOOL_PROPOSED
@@ -372,11 +498,9 @@ class Conversation:
                 }
             result = self.clinic.available(**avail_args)
             with self._lock:
-                self.offered.update(
-                    (s["slot_id"], s)
-                    for k in ("slots", "alternatives")
-                    for s in result.get(k, [])
-                )
+                for k in ("slots", "alternatives"):
+                    for s in result.get(k, []):
+                        _bounded_set(self.offered, s["slot_id"], s)
             return result
 
         # Coordinate same-request executions without holding self._lock across DB I/O.
@@ -386,7 +510,10 @@ class Conversation:
                 if pending_ev is None:
                     if self.closed:
                         return {"error": "CALL_ENDED"}
-                    if expected_turn_id is not None and expected_turn_id != self.turn_id:
+                    if (
+                        expected_session_generation is not None
+                        and expected_session_generation != self.session_generation
+                    ) or (expected_turn_id is not None and expected_turn_id != self.turn_id):
                         return {
                             "error": "STALE_TURN",
                             "instruction": "The caller spoke or interrupted; respond to the newest turn.",
@@ -395,6 +522,11 @@ class Conversation:
                         return {
                             "error": "PHONE_NOT_CONFIRMED",
                             "instruction": "Ask for the full number, read every digit back and wait for confirmation.",
+                        }
+                    if self.principal is not None and self.principal.is_expired():
+                        return {
+                            "error": "TOKEN_EXPIRED",
+                            "instruction": "Your session verification has expired. Please start a fresh call to re-authenticate.",
                         }
                     if self.principal is not None and not self.principal.permits_phone(self.phone):
                         return {
@@ -472,6 +604,15 @@ class Conversation:
                         action_kind = "move"
 
                 if action_kind == "book":
+                    self._record_pending(
+                        request,
+                        "EXECUTING_MUTATE",
+                        storage_req=storage_req,
+                        phone=phone_snap,
+                        principal=principal_snap,
+                        action="book",
+                        slot=slot,
+                    )
                     result = self.clinic.mutate(
                         "book",
                         slot,
@@ -485,7 +626,10 @@ class Conversation:
                     with self._lock:
                         if self.closed:
                             return {"error": "CALL_ENDED"}
-                        if expected_turn_id is not None and expected_turn_id != self.turn_id:
+                        if (
+                            expected_session_generation is not None
+                            and expected_session_generation != self.session_generation
+                        ) or (expected_turn_id is not None and expected_turn_id != self.turn_id):
                             return {"error": "STALE_TURN"}
                         if self.phone != phone_snap or not self.moving:
                             return {
@@ -503,7 +647,7 @@ class Conversation:
                         ref = visit["reference"]
                         source = explicit_source or self.known_slots.get(ref) or known_copy.get(ref)
                         if not source:
-                            self.known_slots[ref] = visit["slot_id"]
+                            _bounded_set(self.known_slots, ref, visit["slot_id"])
                             return {
                                 "error": "SOURCE_REQUIRED",
                                 "visit": visit,
@@ -515,6 +659,15 @@ class Conversation:
                         if gate:
                             return gate
                         storage_req = self._storage_request_id(phone_snap, request)
+                    self._record_pending(
+                        request,
+                        "EXECUTING_MUTATE",
+                        storage_req=storage_req,
+                        phone=phone_snap,
+                        principal=principal_snap,
+                        action="move",
+                        slot=slot,
+                    )
                     result = self.clinic.mutate(
                         "move",
                         slot,
@@ -540,7 +693,10 @@ class Conversation:
                 with self._lock:
                     if self.closed:
                         return {"error": "CALL_ENDED"}
-                    if expected_turn_id is not None and expected_turn_id != self.turn_id:
+                    if (
+                        expected_session_generation is not None
+                        and expected_session_generation != self.session_generation
+                    ) or (expected_turn_id is not None and expected_turn_id != self.turn_id):
                         return {"error": "STALE_TURN"}
                     if self.phone != phone_snap or self.moving:
                         return {
@@ -579,6 +735,15 @@ class Conversation:
                     storage_req = self._storage_request_id(phone_snap, request)
                     self.cancel_question = self.cancel_ref = None
                     self.cancel_ok = False
+                self._record_pending(
+                    request,
+                    "EXECUTING_MUTATE",
+                    storage_req=storage_req,
+                    phone=phone_snap,
+                    principal=principal_snap,
+                    action="cancel",
+                    slot=ref,
+                )
                 result = self.clinic.mutate(
                     "cancel",
                     ref,
@@ -598,10 +763,18 @@ class Conversation:
                     self.turn_phase = TurnPhase.COMMITTED
                     if receipt["reference"] not in self.committed_references:
                         self.committed_references.append(receipt["reference"])
-                    self.known_slots[receipt["reference"]] = receipt["slot_id"]
+                    _bounded_set(self.known_slots, receipt["reference"], receipt["slot_id"])
                     if receipt["status"] == "Cancelled":
                         self.offered.pop(receipt["slot_id"], None)
-                    self.last_result[request] = (name, dict(arguments), result)
+                    _bounded_set(self.last_result, request, (name, dict(arguments), result))
+                    _bounded_set(self._outcome_cache, request, OUTCOME_DEFINITIVE_SUCCESS)
+                    if request in self._pending_mutations:
+                        self._pending_mutations[request]["phase"] = "COMPLETED"
+            else:
+                with self._lock:
+                    _bounded_set(self._outcome_cache, request, classify_tool_outcome(result))
+                    if request in self._pending_mutations:
+                        self._pending_mutations[request]["phase"] = "REJECTED"
             return result
         finally:
             with self._lock:

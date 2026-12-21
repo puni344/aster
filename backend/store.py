@@ -20,6 +20,12 @@ class StorageUnavailableError(RuntimeError):
         self.cause = cause
 
 
+OUTCOME_DEFINITIVE_SUCCESS = "DEFINITIVE_SUCCESS"
+OUTCOME_DEFINITIVE_REJECTION = "DEFINITIVE_REJECTION"
+OUTCOME_DEFINITIVE_ROLLBACK = "DEFINITIVE_ROLLBACK"
+OUTCOME_UNKNOWN = "OUTCOME_UNKNOWN"
+
+
 @dataclass(frozen=True)
 class CallerPrincipal:
     """Verified caller identity distinct from spoken conversational readback."""
@@ -27,9 +33,16 @@ class CallerPrincipal:
     subject: str
     authorized_phones: frozenset[str] = frozenset()
     role: str = "patient"
+    expires_at: int | None = None
 
-    def permits_phone(self, phone: str) -> bool:
-        if not self.subject:
+    def is_expired(self, now_epoch: int | None = None) -> bool:
+        if self.expires_at is None:
+            return False
+        now = int(time.time()) if now_epoch is None else int(now_epoch)
+        return self.expires_at < now
+
+    def permits_phone(self, phone: str, *, now_epoch: int | None = None) -> bool:
+        if not self.subject or self.is_expired(now_epoch):
             return False
         if not self.authorized_phones:
             return False
@@ -93,7 +106,12 @@ def verify_caller_token(
         or role not in {"patient", "desk"}
     ):
         return None
-    return CallerPrincipal(subject=sub.strip(), authorized_phones=frozenset(phones), role=role)
+    return CallerPrincipal(
+        subject=sub.strip(),
+        authorized_phones=frozenset(phones),
+        role=role,
+        expires_at=exp,
+    )
 
 
 class ClinicBackend(Protocol):
@@ -116,6 +134,8 @@ class ClinicBackend(Protocol):
     def changes_for_principal(self, after: int, owner_principal: str) -> tuple[list[dict[str, Any]], int]: ...
 
     def receipt(self, reference: str, phone: str, *, owner_principal: str | None = None) -> dict[str, Any] | None: ...
+
+    def lookup_request(self, request: str) -> dict[str, Any] | None: ...
 
     def owned(self, phone: str, now_iso: str, *, owner_principal: str | None = None) -> list[dict[str, Any]]: ...
 

@@ -9,9 +9,11 @@ import threading
 import time
 from collections import Counter, deque
 from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import suppress
 from dataclasses import dataclass, field
 from enum import StrEnum
+from functools import partial
 from typing import Any
 from uuid import uuid4
 
@@ -105,6 +107,7 @@ class VoiceTimeouts:
     db_tool_secs: float = 10.0
     reconnect_grace_secs: float = 15.0
     cleanup_secs: float = 5.0
+    max_db_concurrency: int = 8
 
     @classmethod
     def from_env(cls) -> VoiceTimeouts:
@@ -117,6 +120,7 @@ class VoiceTimeouts:
             db_tool_secs=_float_env("ASTER_DB_TOOL_TIMEOUT_SECS", 10.0),
             reconnect_grace_secs=_float_env("ASTER_RECONNECT_GRACE_SECS", 15.0),
             cleanup_secs=_float_env("ASTER_CLEANUP_TIMEOUT_SECS", 5.0),
+            max_db_concurrency=max(1, int(os.getenv("ASTER_MAX_DB_CONCURRENCY", "8"))),
         )
 
 
@@ -209,6 +213,7 @@ class SessionRecord:
     session_id: str
     pc_id: str | None
     owner_key: str | None
+    conversation_id: str = field(default_factory=lambda: uuid4().hex)
     generation: int = 1
     state: CallState = CallState.CREATED
     created_mono: float = field(default_factory=time.monotonic)
@@ -270,16 +275,56 @@ class SessionRegistry:
         telemetry: VoiceTelemetry | None = None,
         reconnect_grace_secs: float = 15.0,
         max_ended_history: int = 512,
+        max_sessions: int = 512,
+        max_db_concurrency: int = 8,
         clock: Callable[[], float] = time.monotonic,
     ):
         self._lock = threading.Lock()
         self.telemetry = telemetry or VoiceTelemetry()
         self.reconnect_grace_secs = float(reconnect_grace_secs)
+        self.max_ended_history = max(1, int(max_ended_history))
+        self.max_sessions = max(1, int(max_sessions))
+        self.max_db_concurrency = max(1, int(max_db_concurrency))
         self._clock = clock
         self._sessions: dict[str, SessionRecord] = {}
         self._by_pc: dict[str, SessionRecord] = {}
-        self._ended_pcs: deque[str] = deque(maxlen=max_ended_history)
+        self._ended_pcs: deque[str] = deque(maxlen=self.max_ended_history)
         self._ended_lookup: set[str] = set()
+        self._db_executor: ThreadPoolExecutor | None = ThreadPoolExecutor(
+            max_workers=self.max_db_concurrency, thread_name_prefix="aster-db"
+        )
+        self._db_sem = threading.BoundedSemaphore(self.max_db_concurrency)
+
+    def _ensure_executor(self) -> ThreadPoolExecutor:
+        with self._lock:
+            if self._db_executor is None:
+                self._db_executor = ThreadPoolExecutor(
+                    max_workers=self.max_db_concurrency, thread_name_prefix="aster-db"
+                )
+            return self._db_executor
+
+    async def run_db(self, fn: Callable[..., Any], *args: Any, timeout: float | None = None, **kwargs: Any) -> Any:
+        """Execute blocking DB calls in a bounded dedicated pool without starving asyncio default workers."""
+        if not self._db_sem.acquire(timeout=0.25):
+            self.telemetry.record("db.executor_saturated")
+            raise TimeoutError("Database worker pool saturated")
+        released = False
+        executor = self._ensure_executor()
+        loop = asyncio.get_running_loop()
+
+        def _call():
+            nonlocal released
+            try:
+                return fn(*args, **kwargs)
+            finally:
+                if not released:
+                    released = True
+                    self._db_sem.release()
+
+        fut = loop.run_in_executor(executor, partial(_call))
+        if timeout is None:
+            return await fut
+        return await asyncio.wait_for(asyncio.shield(fut), timeout=timeout)
 
     def active_count(self) -> int:
         with self._lock:
@@ -311,6 +356,14 @@ class SessionRegistry:
             _clock=self._clock,
         )
         with self._lock:
+            if len(self._sessions) >= self.max_sessions:
+                terminal_ids = [
+                    sid for sid, item in self._sessions.items() if item.state in TERMINAL_CALL_STATES
+                ]
+                for sid in terminal_ids[: len(self._sessions) - self.max_sessions + 1]:
+                    dead = self._sessions.pop(sid, None)
+                    if dead and dead.pc_id and self._by_pc.get(dead.pc_id) is dead:
+                        self._by_pc.pop(dead.pc_id, None)
             self._sessions[rec.session_id] = rec
             if pc_id:
                 self._by_pc[pc_id] = rec
@@ -476,3 +529,8 @@ class SessionRegistry:
             ids = list(self._sessions.keys())
         for sid in ids:
             await self.cleanup_session(sid, terminal_state=CallState.CLOSED, reason="shutdown", cancel_task=True)
+        with self._lock:
+            executor = self._db_executor
+            self._db_executor = None
+        if executor is not None:
+            executor.shutdown(wait=False, cancel_futures=False)

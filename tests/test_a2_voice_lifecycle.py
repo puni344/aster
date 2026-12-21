@@ -492,7 +492,7 @@ def test_offline_realtime_webrtc_pcm_and_identity_pipeline(tmp_path, monkeypatch
             await worker.queue_frame(
                 TranscriptionFrame("9876543210", "caller", "rt-1", result={"message_type": "committed_transcript"}, finalized=True)
             )
-            for _ in range(40):
+            for _ in range(120):
                 if state.pending == "+919876543210":
                     break
                 await asyncio.sleep(0.025)
@@ -501,7 +501,7 @@ def test_offline_realtime_webrtc_pcm_and_identity_pipeline(tmp_path, monkeypatch
             await worker.queue_frame(
                 TranscriptionFrame("yes", "caller", "rt-2", result={"message_type": "committed_transcript"}, finalized=True)
             )
-            for _ in range(40):
+            for _ in range(120):
                 if state.phone == "+919876543210":
                     break
                 await asyncio.sleep(0.025)

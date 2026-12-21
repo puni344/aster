@@ -58,6 +58,7 @@ async def lifespan(app):
     app.state.registry = SessionRegistry(
         telemetry=app.state.telemetry,
         reconnect_grace_secs=timeouts.reconnect_grace_secs,
+        max_db_concurrency=timeouts.max_db_concurrency,
     )
     app.state.clinic = create_clinic_from_env()
     app.state.handler = None
@@ -162,12 +163,16 @@ async def offer(body: Offer, request: Request):
     owner_key = principal.subject if principal is not None else None
     if body.pc_id and body.pc_id in app.state.pc_owners and app.state.pc_owners[body.pc_id] != owner_key:
         raise HTTPException(403, "Signaling session is owned by another caller")
-    tag, _status_code, _ = app.state.registry.validate_offer(
+    tag, _status_code, existing_session = app.state.registry.validate_offer(
         pc_id=body.pc_id,
         owner_key=owner_key,
         restart_pc=body.restart_pc,
         expected_generation=body.generation,
     )
+    if tag == "reuse" and existing_session is not None:
+        conv = getattr(existing_session, "_conversation", None)
+        if conv is not None:
+            conv.bind_session_generation(existing_session.generation)
     if tag == "forbidden":
         raise HTTPException(403, "Signaling session is owned by another caller")
     if tag == "stale_generation":
@@ -211,6 +216,8 @@ async def offer(body: Offer, request: Request):
                     kwargs["session"] = session
                     kwargs["telemetry"] = app.state.telemetry
                     kwargs["timeouts"] = timeouts
+                    if "registry" in params or var_kw:
+                        kwargs["registry"] = app.state.registry
                 await build_call(peer, app.state.clinic, **kwargs)
             except asyncio.CancelledError:
                 reason = "cancelled"

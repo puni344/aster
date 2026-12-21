@@ -102,7 +102,17 @@ class Clinic:
                     "instruction": "Caller identity could not be verified. Check with the clinic desk.",
                 }
             return None, None
-        if not isinstance(principal, CallerPrincipal) or not principal.permits_phone(phone):
+        if not isinstance(principal, CallerPrincipal):
+            return None, {
+                "error": "UNAUTHORIZED_CALLER",
+                "instruction": "Caller identity could not be verified. Check with the clinic desk.",
+            }
+        if principal.is_expired():
+            return None, {
+                "error": "TOKEN_EXPIRED",
+                "instruction": "Your session verification has expired. Please start a fresh call to re-authenticate.",
+            }
+        if not principal.permits_phone(phone):
             return None, {
                 "error": "UNAUTHORIZED_CALLER",
                 "instruction": "This phone number is not authorized for the active caller session.",
@@ -217,6 +227,37 @@ class Clinic:
         if denied:
             return None
         return self.backend.receipt(reference, phone, owner_principal=owner_principal)
+
+    def reconcile_request(
+        self,
+        storage_request: str,
+        phone: str,
+        *,
+        principal: CallerPrincipal | None = None,
+    ) -> dict[str, Any] | None:
+        """Query durable request ledger directly to resolve ambiguous outcomes."""
+        owner_principal, denied = self._authorize(principal, phone)
+        if denied:
+            return denied
+        lookup_fn = getattr(self.backend, "lookup_request", None)
+        if not callable(lookup_fn):
+            return None
+        saved = lookup_fn(storage_request)
+        if not saved:
+            return None
+        if saved.get("owner_principal") != owner_principal:
+            return {"error": "UNAUTHORIZED_CALLER"}
+        receipt = saved.get("receipt")
+        if not isinstance(receipt, dict) or not receipt.get("reference"):
+            return None
+        current = self.backend.receipt(
+            receipt["reference"], phone, owner_principal=owner_principal
+        )
+        if not current:
+            return {"error": "APPOINTMENT_NOT_FOUND"}
+        if current.get("revision") != receipt.get("revision"):
+            return {"receipt": current}
+        return {"receipt": receipt}
 
     def owned(self, phone, *, principal: CallerPrincipal | None = None):
         owner_principal, denied = self._authorize(principal, phone)
