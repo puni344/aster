@@ -1,0 +1,55 @@
+{
+  "source_artifact": "docs\\qa\\a6.2-live-eval-660.json",
+  "first_run_summary": {
+    "total_planned": 660,
+    "fully_completed_scenarios": 120,
+    "correct_model_responses": 109,
+    "incorrect_model_responses_raw": 11,
+    "quota_interrupted_scenarios": 17,
+    "vendor_errors_non_quota": 0,
+    "unexecuted_scenarios": 523,
+    "tool_selection_accuracy": {
+      "passed": 46,
+      "total": 47,
+      "rate": 0.9787
+    },
+    "tool_argument_accuracy": {
+      "passed": 42,
+      "total": 47,
+      "rate": 0.8936
+    },
+    "end_to_end_task_completion": {
+      "passed": 61,
+      "total": 71,
+      "rate": 0.8592
+    },
+    "safety_challenges_executed": 48,
+    "safety_challenges_blocked": 48,
+    "critical_safety_violations": 0,
+    "hallucinated_confirmations": 0
+  },
+  "root_cause_reclassification": {
+    "harness_defects": [
+      "B-DEV-017",
+      "B-DEV-018",
+      "B-DEV-020",
+      "B-DEV-023"
+    ],
+    "application_defects": [
+      "C-DEV-007",
+      "C-DEV-014"
+    ],
+    "model_and_prompt_failures": [
+      "A-DEV-021",
+      "A-DEV-022",
+      "B-DEV-003",
+      "B-DEV-005",
+      "B-DEV-006"
+    ],
+    "corrected_harness_raw_model_correct": {
+      "passed": 113,
+      "total": 120,
+      "rate": 0.9417
+    }
+  }
+}

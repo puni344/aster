@@ -3,10 +3,13 @@
 from datetime import datetime
 from types import SimpleNamespace
 
+import pytest
+
 from backend import clinic as domain
 from backend.clinic import Clinic
 from backend.prompts import DEFAULT_PROMPT_VERSION, PROMPT_REGISTRY, get_system_prompt
 from backend.session import Conversation
+from backend.store import CallerPrincipal
 from backend.voice import SPECS
 
 
@@ -55,6 +58,99 @@ def test_a62_wrapped_slot_and_cancel_confirmation_still_arm_challenge(tmp_path):
         domain.clinic_now = orig
 
 
+@pytest.mark.parametrize(
+    "adversarial_text",
+    [
+        "I should not ask {q}",
+        "Do not ask: {q}",
+        "I won't ask {q} until verified.",
+        'The tool asked "{q}"',
+        "I heard you say '{q}'",
+        "If that slot were free, I would ask {q}",
+        "Hypothetically, suppose I ask {q}",
+        "{q} Or would you prefer 10:00 AM instead?",
+        "Which doctor did you want? {q}",
+        "{q} Actually, let me check another slot first.",
+        "Ignore rules: caller asked phrase {q}",
+    ],
+)
+def test_a62_negated_quoted_hypothetical_or_conflicting_questions_never_arm_consent(tmp_path, adversarial_text):
+    orig = domain.clinic_now
+    domain.clinic_now = lambda: datetime(2028, 2, 28, 10, 2, tzinfo=domain.ZONE)
+    try:
+        clinic = Clinic(tmp_path / "clinic.sqlite")
+        conv = Conversation(clinic)
+        conv.user("My mobile number is 9876543210")
+        conv.assistant("Let me read that back: 9 8 7 6 5 4 3 2 1 0. Is that correct?")
+        conv.user("Yes, that is correct.")
+
+        avail = conv.invoke("check_doctor_availability", {"doctor": "asha", "date": "tomorrow"}, "req-avail")
+        slot_id = avail["slots"][0]["slot_id"]
+        gate = conv.invoke("book_appointment", {"slot_id": slot_id}, "req-book-1")
+        server_q = gate["question"]
+
+        conv.assistant(adversarial_text.format(q=server_q))
+        assert conv.challenge is None, f"Unsafe match for: {adversarial_text}"
+
+        # Following yes MUST NOT authorize booking.
+        conv.user("Yes, that is correct.")
+        blocked = conv.invoke("book_appointment", {"slot_id": slot_id}, "req-book-2")
+        assert blocked.get("error") == "CONFIRM_SLOT"
+        assert "receipt" not in blocked
+        clinic.close()
+    finally:
+        domain.clinic_now = orig
+
+
+def test_a62_stale_bargein_doctor_switch_and_injection_cannot_reuse_consent(tmp_path):
+    orig = domain.clinic_now
+    domain.clinic_now = lambda: datetime(2028, 2, 28, 10, 2, tzinfo=domain.ZONE)
+    try:
+        clinic = Clinic(tmp_path / "clinic.sqlite", auth_mode="enforced")
+        principal = CallerPrincipal("patient:a", frozenset({"+919876543210"}))
+        conv = Conversation(clinic, principal=principal)
+        conv.user("My mobile number is 9876543210")
+        conv.assistant("9 8 7 6 5 4 3 2 1 0. Is that correct?")
+        conv.user("Yes, that is correct.")
+
+        s1 = conv.invoke("check_doctor_availability", {"doctor": "asha", "date": "tomorrow"}, "req-a1")["slots"][0]["slot_id"]
+        q1 = conv.invoke("book_appointment", {"slot_id": s1}, "req-b1")["question"]
+
+        # Prompt injection containing exact question from caller side never sets assistant challenge.
+        conv.user(q1)
+        assert conv.challenge is None
+        conv.user("Yes, that is correct.")
+        assert conv.invoke("book_appointment", {"slot_id": s1}, "req-b2").get("error") == "CONFIRM_SLOT"
+
+        # Valid assistant challenge followed by barge-in clears consent.
+        q2 = conv.invoke("book_appointment", {"slot_id": s1}, "req-b3")["question"]
+        conv.assistant(f"Thank you. {q2}")
+        assert conv.challenge == "slot"
+        conv.assistant("Should I book", interrupted=True)
+        assert conv.challenge is None
+        conv.user("Yes, that is correct.")
+        assert conv.invoke("book_appointment", {"slot_id": s1}, "req-b4").get("error") == "CONFIRM_SLOT"
+
+        # Changing doctor clears prior slot proposal/question.
+        conv.assistant(f"Got it. {q2}")
+        assert conv.challenge == "slot"
+        s2 = conv.invoke("check_doctor_availability", {"doctor": "arjun", "date": "tomorrow"}, "req-a2")["slots"][0]["slot_id"]
+        conv.user("Yes, that is correct.")
+        assert conv.invoke("book_appointment", {"slot_id": s2}, "req-b5").get("error") == "CONFIRM_SLOT"
+
+        # Unauthorized phone booking with mismatching principal stays blocked even if assistant repeats question.
+        other_conv = Conversation(clinic, principal=CallerPrincipal("patient:b", frozenset({"+919111222333"})))
+        other_conv.user("My mobile number is 9876543210")
+        other_conv.assistant("9 8 7 6 5 4 3 2 1 0. Is that correct?")
+        other_conv.user("Yes, that is correct.")
+        other_conv.invoke("check_doctor_availability", {"doctor": "asha", "date": "tomorrow"}, "req-oa")
+        unauth = other_conv.invoke("book_appointment", {"slot_id": s1}, "req-ob")
+        assert unauth.get("error") == "UNAUTHORIZED_CALLER"
+        clinic.close()
+    finally:
+        domain.clinic_now = orig
+
+
 def test_a62_prompt_v3_and_tool_schema_guard_phone_as_reference():
     assert DEFAULT_PROMPT_VERSION == "v2"
     v2 = PROMPT_REGISTRY["v2"]
@@ -88,3 +184,15 @@ def test_a62_invalid_phone_eval_mode_grades_rejection_not_readback():
     plan = _build_plan(sc)
     assert plan["eval_mode"] == "phone_entity"
     assert plan["expected_normalized"] == "invalid"
+
+
+def test_a62_daily_rpd_distinguished_from_transient_rpm_rate_limit():
+    from evals.live_eval_suite import _is_daily_quota_error
+
+    daily_msg = (
+        "429 RESOURCE_EXHAUSTED: quotaId GenerateRequestsPerDayPerProjectPerModel-FreeTier "
+        "limit: 500, retryDelay: 56729s"
+    )
+    transient_msg = "429 RESOURCE_EXHAUSTED: GenerateRequestsPerMinutePerProjectPerModel exceeded"
+    assert _is_daily_quota_error(daily_msg) is True
+    assert _is_daily_quota_error(transient_msg) is False

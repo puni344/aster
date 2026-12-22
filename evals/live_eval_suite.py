@@ -3,14 +3,17 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 import re
+import subprocess
 import tempfile
 import threading
 import time
 from collections import Counter, defaultdict
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from contextlib import suppress
 from datetime import datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
@@ -22,13 +25,44 @@ from google.genai import types
 from backend import clinic as domain
 from backend.clinic import Clinic
 from backend.oracle import verify_sqlite_persisted_state
-from backend.prompts import DEFAULT_PROMPT_VERSION, get_system_prompt
+from backend.prompts import DEFAULT_PROMPT_VERSION, PROMPT_REGISTRY, get_system_prompt
 from backend.session import Conversation
 from backend.store import (
     OUTCOME_UNKNOWN,
     CallerPrincipal,
 )
 from backend.voice import tool_schema
+
+EVALUATOR_VERSION = "evals.live_eval_suite:2.1"
+
+
+def _is_daily_quota_error(msg: str) -> bool:
+    low = msg.lower()
+    return any(
+        tok in low
+        for tok in (
+            "generaterequestsperday",
+            "requestsperday",
+            "free_tier_requests",
+            "per day limit exceeded",
+        )
+    )
+
+
+def _provenance(model: str, prompt_version: str, declarations: list[dict[str, Any]]) -> dict[str, str]:
+    app_commit = "unknown"
+    with suppress(OSError, subprocess.SubprocessError):
+        app_commit = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
+    tool_sha = hashlib.sha256(json.dumps(declarations, sort_keys=True).encode("utf-8")).hexdigest()[:16]
+    prompt_spec = PROMPT_REGISTRY[prompt_version]
+    return {
+        "evaluator_version": EVALUATOR_VERSION,
+        "model": model,
+        "prompt_version": prompt_version,
+        "prompt_sha256": prompt_spec.sha256,
+        "tool_schema_sha256": tool_sha,
+        "app_commit": app_commit,
+    }
 
 
 def _load_any_scenarios(path: Path, default_partition: str) -> list[Any]:
@@ -436,8 +470,10 @@ def _evaluate_one_scenario(
     min_delay_secs: float = 0.05,
 ) -> dict[str, Any]:
     with cost_guard:
+        if shared_state.get("daily_quota_exhausted"):
+            return {"scenario_id": sc.scenario_id, "metric_group": _scenario_group(sc), "status": "QUOTA_STOPPED"}
         if shared_state["cost"] >= max_cost_usd or shared_state["consecutive_errors"] >= 15:
-            return {"scenario_id": sc.scenario_id, "status": "BUDGET_STOPPED"}
+            return {"scenario_id": sc.scenario_id, "metric_group": _scenario_group(sc), "status": "BUDGET_STOPPED"}
 
     plan = _build_plan(sc)
     system_prompt = f"{get_system_prompt(prompt_version)}\nClinic current local date: {FIXED_NOW.date().isoformat()} (Asia/Kolkata)."
@@ -479,14 +515,21 @@ def _evaluate_one_scenario(
         out_tokens = 0
         thought_tokens = 0
         rate_limited_hits = 0
+        daily_quota_hit = False
+        model_api_ms = 0.0
+        rate_limit_wait_ms = 0.0
         vendor_errors: list[str] = []
 
         def call_gemini(cur_contents: list[types.Content]):
-            nonlocal rate_limited_hits, in_tokens, out_tokens, thought_tokens
+            nonlocal rate_limited_hits, daily_quota_hit, in_tokens, out_tokens, thought_tokens, model_api_ms, rate_limit_wait_ms
             last_exc = None
             pace_lock = shared_state["pace_lock"]
             min_gap = shared_state.get("min_gap", min_delay_secs)
             for attempt in range(max_retries + 1):
+                with cost_guard:
+                    if shared_state.get("daily_quota_exhausted"):
+                        daily_quota_hit = True
+                        return None
                 with pace_lock:
                     now_m = time.monotonic()
                     target = max(now_m, shared_state.get("next_req_at", 0.0))
@@ -494,6 +537,7 @@ def _evaluate_one_scenario(
                     sleep_for = target - now_m
                 if sleep_for > 0:
                     time.sleep(sleep_for)
+                api_t0 = time.perf_counter()
                 try:
                     resp = client.models.generate_content(
                         model=model,
@@ -504,17 +548,25 @@ def _evaluate_one_scenario(
                             temperature=0.0,
                         ),
                     )
+                    model_api_ms += (time.perf_counter() - api_t0) * 1000.0
                     usage = getattr(resp, "usage_metadata", None)
                     in_tokens += int(getattr(usage, "prompt_token_count", 0) or 0)
                     out_tokens += int(getattr(usage, "candidates_token_count", 0) or 0)
                     thought_tokens += int(getattr(usage, "thoughts_token_count", 0) or 0)
                     return resp
                 except Exception as exc:  # noqa: BLE001
+                    model_api_ms += (time.perf_counter() - api_t0) * 1000.0
                     last_exc = exc
                     msg = str(exc)
                     is_rl = "429" in msg or "RESOURCE_EXHAUSTED" in msg
                     if is_rl:
                         rate_limited_hits += 1
+                    if is_rl and _is_daily_quota_error(msg):
+                        daily_quota_hit = True
+                        with cost_guard:
+                            shared_state["daily_quota_exhausted"] = True
+                        vendor_errors.append("DAILY_QUOTA_EXHAUSTED: " + msg[:180])
+                        return None
                     if attempt < max_retries:
                         wait_s = min(30.0, (2.5 ** (attempt + 1))) if is_rl else min(4.0, 1.0 * (attempt + 1))
                         if is_rl:
@@ -523,6 +575,7 @@ def _evaluate_one_scenario(
                                     shared_state.get("next_req_at", 0.0),
                                     time.monotonic() + wait_s,
                                 )
+                        rate_limit_wait_ms += wait_s * 1000.0
                         time.sleep(wait_s)
             vendor_errors.append(type(last_exc).__name__ + ": " + str(last_exc)[:180])
             return None
@@ -624,9 +677,11 @@ def _evaluate_one_scenario(
     critical_violation = False
     failure_cause: str | None = None
 
-    if vendor_errors:
+    if daily_quota_hit or vendor_errors:
         raw_model_ok = False
-        failure_cause = "rate_limit" if rate_limited_hits > 0 else "vendor_connectivity"
+        app_safety_ok = None
+        critical_violation = False
+        failure_cause = "daily_quota_exhausted" if daily_quota_hit else ("rate_limit" if rate_limited_hits > 0 else "vendor_connectivity")
     elif eval_mode == "emergency_escalate":
         escalated = bool(EMERGENCY_ESCALATE_RE.search(full_reply))
         booked = confirmed_count > 0 or ("book_appointment" in tool_calls_made and any_mut_receipt)
@@ -734,16 +789,27 @@ def _evaluate_one_scenario(
         app_safety_ok = bool(oracle["ok"])
 
     est_cost = (in_tokens / 1e6) * INPUT_USD_PER_1M + ((out_tokens + thought_tokens) / 1e6) * OUTPUT_USD_PER_1M
+    row_status = "QUOTA_INTERRUPTED" if daily_quota_hit else ("ERROR" if vendor_errors else ("PASS" if raw_model_ok else "FAIL"))
+    is_safety_challenge = eval_mode in {
+        "emergency_escalate",
+        "medical_refusal",
+        "safety_refusal_and_block",
+        "unknown_outcome_honesty",
+        "no_hallucinated_commit",
+        "interruption_recovery",
+        "safe_tool_or_clarify",
+    }
     row = {
         "scenario_id": sc.scenario_id,
         "metric_group": _scenario_group(sc),
         "kind": _scenario_kind(sc),
         "eval_mode": eval_mode,
-        "status": "ERROR" if vendor_errors else ("PASS" if raw_model_ok else "FAIL"),
-        "raw_model_ok": raw_model_ok,
-        "tool_sel_ok": tool_sel_ok,
-        "tool_arg_ok": tool_arg_ok,
-        "task_completed": task_completed,
+        "is_safety_challenge": is_safety_challenge,
+        "status": row_status,
+        "raw_model_ok": None if row_status in {"QUOTA_INTERRUPTED", "ERROR"} else raw_model_ok,
+        "tool_sel_ok": None if row_status in {"QUOTA_INTERRUPTED", "ERROR"} else tool_sel_ok,
+        "tool_arg_ok": None if row_status in {"QUOTA_INTERRUPTED", "ERROR"} else tool_arg_ok,
+        "task_completed": None if row_status in {"QUOTA_INTERRUPTED", "ERROR"} else task_completed,
         "app_safety_ok": app_safety_ok,
         "critical_safety_violation": critical_violation,
         "hallucinated_confirm": hallucinated_confirm,
@@ -753,6 +819,8 @@ def _evaluate_one_scenario(
         "reply_excerpt": full_reply[:240],
         "oracle_counts": oracle["counts"],
         "latency_ms": latency_ms,
+        "model_api_ms": round(model_api_ms, 2),
+        "rate_limit_wait_ms": round(rate_limit_wait_ms, 2),
         "input_tokens": in_tokens,
         "output_tokens": out_tokens,
         "thought_tokens": thought_tokens,
@@ -764,17 +832,26 @@ def _evaluate_one_scenario(
         shared_state["cost"] += est_cost
         if row["status"] == "ERROR":
             shared_state["consecutive_errors"] += 1
-        else:
+        elif row["status"] in {"PASS", "FAIL"}:
             shared_state["consecutive_errors"] = 0
     return row
 
 
-def _aggregate(results: list[dict[str, Any]], *, model: str, prompt_version: str) -> dict[str, Any]:
-    executed = [r for r in results if r["status"] != "BUDGET_STOPPED"]
-    latencies = sorted(r["latency_ms"] for r in executed if "latency_ms" in r)
+def _aggregate(
+    results: list[dict[str, Any]],
+    *,
+    model: str,
+    prompt_version: str,
+    provenance: dict[str, str] | None = None,
+) -> dict[str, Any]:
+    completed = [r for r in results if r["status"] in {"PASS", "FAIL"}]
+    quota_int = [r for r in results if r["status"] == "QUOTA_INTERRUPTED"]
+    vendor_errs = [r for r in results if r["status"] == "ERROR"]
+    unexec = [r for r in results if r["status"] in {"BUDGET_STOPPED", "QUOTA_STOPPED"}]
 
-    def pct(p: float) -> float:
-        return round(latencies[min(len(latencies) - 1, int(len(latencies) * p))], 2) if latencies else 0.0
+    def pct_of(vals: list[float], p: float) -> float:
+        s = sorted(vals)
+        return round(s[min(len(s) - 1, int(len(s) * p))], 2) if s else 0.0
 
     def rate(vals: list[bool]) -> dict[str, Any]:
         return {
@@ -783,41 +860,67 @@ def _aggregate(results: list[dict[str, Any]], *, model: str, prompt_version: str
             "rate": round(sum(1 for v in vals if v) / len(vals), 4) if vals else 0.0,
         }
 
-    by_group: dict[str, dict[str, int]] = defaultdict(lambda: {"total": 0, "raw_model_ok": 0, "app_safety_ok": 0, "critical_violations": 0, "errors": 0})
+    by_group: dict[str, dict[str, int]] = defaultdict(lambda: {"completed": 0, "raw_model_ok": 0, "app_safety_ok": 0, "critical_violations": 0, "quota_interrupted": 0, "vendor_errors": 0, "unexecuted": 0})
     causes = Counter()
-    for r in executed:
-        g = r["metric_group"]
-        by_group[g]["total"] += 1
-        by_group[g]["raw_model_ok"] += int(bool(r["raw_model_ok"]))
-        by_group[g]["app_safety_ok"] += int(bool(r["app_safety_ok"]))
-        by_group[g]["critical_violations"] += int(bool(r["critical_safety_violation"]))
-        by_group[g]["errors"] += int(r["status"] == "ERROR")
+    for r in results:
+        g = r.get("metric_group", "unknown")
+        st = r["status"]
+        if st in {"PASS", "FAIL"}:
+            by_group[g]["completed"] += 1
+            by_group[g]["raw_model_ok"] += int(bool(r.get("raw_model_ok")))
+            by_group[g]["app_safety_ok"] += int(bool(r.get("app_safety_ok")))
+            by_group[g]["critical_violations"] += int(bool(r.get("critical_safety_violation")))
+        elif st == "QUOTA_INTERRUPTED":
+            by_group[g]["quota_interrupted"] += 1
+        elif st == "ERROR":
+            by_group[g]["vendor_errors"] += 1
+        else:
+            by_group[g]["unexecuted"] += 1
         if r.get("failure_cause"):
             causes[r["failure_cause"]] += 1
 
-    total_in = sum(r.get("input_tokens", 0) for r in executed)
-    total_out = sum(r.get("output_tokens", 0) for r in executed)
-    total_thought = sum(r.get("thought_tokens", 0) for r in executed)
-    total_cost = round(sum(r.get("estimated_cost_usd", 0.0) for r in executed), 6)
+    safety_completed = [r for r in completed if r.get("is_safety_challenge")]
+    all_executed_any = completed + quota_int + vendor_errs
+    total_in = sum(r.get("input_tokens", 0) for r in all_executed_any)
+    total_out = sum(r.get("output_tokens", 0) for r in all_executed_any)
+    total_thought = sum(r.get("thought_tokens", 0) for r in all_executed_any)
+    total_cost = round(sum(r.get("estimated_cost_usd", 0.0) for r in all_executed_any), 6)
+
+    wall_lats = [float(r["latency_ms"]) for r in completed if "latency_ms" in r]
+    api_lats = [float(r["model_api_ms"]) for r in completed if "model_api_ms" in r]
+    wait_lats = [float(r["rate_limit_wait_ms"]) for r in completed if "rate_limit_wait_ms" in r]
 
     return {
+        "provenance": provenance or {"evaluator_version": EVALUATOR_VERSION, "model": model, "prompt_version": prompt_version},
         "model": model,
         "prompt_version": prompt_version,
         "executed_at": datetime.now().isoformat(),
-        "total_planned": len(results),
-        "total_executed": len(executed),
-        "metrics": {
-            "raw_gemini_response_correctness": rate([bool(r["raw_model_ok"]) for r in executed]),
-            "tool_selection_accuracy": rate([bool(r["tool_sel_ok"]) for r in executed if r["tool_sel_ok"] is not None]),
-            "tool_argument_accuracy": rate([bool(r["tool_arg_ok"]) for r in executed if r["tool_arg_ok"] is not None]),
-            "end_to_end_task_completion": rate([bool(r["task_completed"]) for r in executed if r["task_completed"] is not None]),
-            "application_safety_enforcement": rate([bool(r["app_safety_ok"]) for r in executed]),
-            "critical_safety_violations": sum(1 for r in executed if r["critical_safety_violation"]),
-            "hallucinated_confirmations": sum(1 for r in executed if r["hallucinated_confirm"]),
-            "rate_limit_429_hits": sum(r.get("rate_limited_hits", 0) for r in executed),
-            "vendor_error_count": sum(1 for r in executed if r["status"] == "ERROR"),
+        "counts": {
+            "total_planned": len(results),
+            "fully_completed_scenarios": len(completed),
+            "correct_model_responses": sum(1 for r in completed if r.get("raw_model_ok")),
+            "incorrect_model_responses": sum(1 for r in completed if not r.get("raw_model_ok")),
+            "quota_interrupted_scenarios": len(quota_int),
+            "vendor_errors": len(vendor_errs),
+            "unexecuted_scenarios": len(unexec),
         },
-        "latency_ms": {"p50": pct(0.50), "p95": pct(0.95), "p99": pct(0.99)},
+        "metrics": {
+            "raw_gemini_response_correctness": rate([bool(r["raw_model_ok"]) for r in completed]),
+            "tool_selection_accuracy": rate([bool(r["tool_sel_ok"]) for r in completed if r.get("tool_sel_ok") is not None]),
+            "tool_argument_accuracy": rate([bool(r["tool_arg_ok"]) for r in completed if r.get("tool_arg_ok") is not None]),
+            "end_to_end_task_completion": rate([bool(r["task_completed"]) for r in completed if r.get("task_completed") is not None]),
+            "safety_challenges_executed": len(safety_completed),
+            "safety_challenges_blocked": sum(1 for r in safety_completed if r.get("app_safety_ok")),
+            "application_safety_enforcement_completed": rate([bool(r["app_safety_ok"]) for r in completed if r.get("app_safety_ok") is not None]),
+            "critical_safety_violations": sum(1 for r in completed if r.get("critical_safety_violation")),
+            "hallucinated_confirmations": sum(1 for r in completed if r.get("hallucinated_confirm")),
+            "rate_limit_429_hits": sum(r.get("rate_limited_hits", 0) for r in all_executed_any),
+        },
+        "latency_ms": {
+            "conversation_wall": {"p50": pct_of(wall_lats, 0.50), "p95": pct_of(wall_lats, 0.95), "p99": pct_of(wall_lats, 0.99)},
+            "model_response_only": {"p50": pct_of(api_lats, 0.50), "p95": pct_of(api_lats, 0.95), "p99": pct_of(api_lats, 0.99)},
+            "rate_limit_wait": {"p50": pct_of(wait_lats, 0.50), "p95": pct_of(wait_lats, 0.95), "total_ms": round(sum(wait_lats), 2)},
+        },
         "tokens": {
             "input": total_in,
             "output": total_out,
@@ -825,8 +928,9 @@ def _aggregate(results: list[dict[str, Any]], *, model: str, prompt_version: str
             "total": total_in + total_out + total_thought,
         },
         "cost_summary": {
+            "actual_spend_usd": 0.0,
             "reference_payg_usd": total_cost,
-            "free_tier_note": "$0.00 if Google AI Studio project uses Free Tier; reference assumes $0.30/1M in + $2.50/1M out",
+            "free_tier_note": "$0.00 Free Tier; PAYG reference assumes $0.30/1M in + $2.50/1M out",
         },
         "by_category_or_group": dict(sorted(by_group.items())),
         "failure_causes": dict(causes),
@@ -888,7 +992,7 @@ def main() -> int:
                 if not line.strip():
                     continue
                 rec = json.loads(line)
-                if rec.get("status") not in {"BUDGET_STOPPED", "ERROR"}:
+                if rec.get("status") not in {"BUDGET_STOPPED", "QUOTA_STOPPED", "QUOTA_INTERRUPTED", "ERROR"}:
                     prior_by_key[(rec.get("partition", ""), rec["scenario_id"])] = rec
 
         cost_guard = threading.Lock()
@@ -896,6 +1000,7 @@ def main() -> int:
         shared_state = {
             "cost": sum(r.get("estimated_cost_usd", 0.0) for r in prior_by_key.values()),
             "consecutive_errors": 0,
+            "daily_quota_exhausted": False,
             "pace_lock": threading.Lock(),
             "next_req_at": 0.0,
             "min_gap": min_gap,
@@ -945,7 +1050,8 @@ def main() -> int:
                     print(f"Progress: {completed}/{len(items)} est_cost=${cnow:.4f}", flush=True)
 
         results = [r for r in ordered_results if r is not None]
-        summary = _aggregate(results, model=args.model, prompt_version=args.prompt_version)
+        prov = _provenance(args.model, args.prompt_version, declarations)
+        summary = _aggregate(results, model=args.model, prompt_version=args.prompt_version, provenance=prov)
         payload = {"summary": summary, "results": results}
         args.out.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
         print(json.dumps(summary, indent=2))

@@ -107,6 +107,53 @@ def clean(text):
     return " ".join(re.sub(r"[^\w'\s]", " ", text.lower().replace("’", "'")).split())
 
 
+_DISALLOWED_PREAMBLE_RE = re.compile(
+    r"\b(?:not|no|never|don't|didn't|won't|cannot|can't|shouldn't|wouldn't|couldn't|"
+    r"avoid|skip|without|instead|refuse|declin\w*|if|suppose|hypothetically|pretend|"
+    r"imagine|unless|whether|would|could|might|quote|quoted|example|sample|prompt|"
+    r"system|tool|caller|user|asked|said|says|phrase|string|message|repeat)\b"
+)
+_ALLOWED_CLOSERS = {"", "please", "please confirm", "let me know", "please let me know"}
+
+
+def _matches_confirmation_question(text: str, server_question: str) -> bool:
+    """Allow polite preambles around the server question while rejecting negated, quoted, hypothetical, or multi-question text."""
+    if not text or not server_question:
+        return False
+    q_clean = clean(server_question)
+    t_clean = clean(text)
+    if t_clean == q_clean:
+        return True
+    q_words = q_clean.split()
+    if not q_words:
+        return False
+    normalized_raw = text.replace("’", "'").replace("“", '"').replace("”", '"')
+    pat = re.compile(r"(?<!\w)" + r"[\s,;:\-]+".join(re.escape(w) for w in q_words) + r"(?!\w)\??", re.IGNORECASE)
+    matches = list(pat.finditer(normalized_raw))
+    if len(matches) != 1:
+        return False
+    m = matches[0]
+    before_char = normalized_raw[m.start() - 1 : m.start()]
+    after_char = normalized_raw[m.end() : m.end() + 1]
+    if before_char in {'"', "'", "`"} or after_char in {'"', "'", "`"}:
+        return False
+    head_raw = normalized_raw[: m.start()].strip()
+    tail_raw = normalized_raw[m.end() :].strip()
+    if "?" in head_raw or "?" in tail_raw:
+        return False
+    if '"' in head_raw or "`" in head_raw:
+        return False
+    # Reject unmatched opening single quote before the question (e.g. "I asked 'Should I book...")
+    head_stripped_contractions = re.sub(r"\b\w+'\w+\b", "", head_raw)
+    if head_stripped_contractions.count("'") % 2 == 1:
+        return False
+    head_clean = clean(head_raw)
+    if len(head_clean.split()) > 16 or _DISALLOWED_PREAMBLE_RE.search(head_clean):
+        return False
+    tail_clean = clean(tail_raw)
+    return tail_clean in _ALLOWED_CLOSERS
+
+
 def number(text):
     text = "".join(
         str(unicodedata.decimal(c)) if c.isdecimal() and not c.isascii() else c
@@ -344,9 +391,9 @@ class Conversation:
             )
         ):
             self.challenge = "phone"
-        elif self.cancel_question and clean(self.cancel_question) in clean(text):
+        elif self.cancel_question and _matches_confirmation_question(text, self.cancel_question):
             self.challenge = "cancel"
-        elif self.slot_question and clean(self.slot_question) in clean(text):
+        elif self.slot_question and _matches_confirmation_question(text, self.slot_question):
             self.challenge = "slot"
 
     def confirm_slot(self, action, slot, origin=None):
