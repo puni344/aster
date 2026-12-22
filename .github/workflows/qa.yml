@@ -1,15 +1,95 @@
-name: Aster deterministic checks
-on: [push, pull_request]
+name: Aster Verification Pipeline
+
+on:
+  push:
+  pull_request:
+
 permissions:
   contents: read
+
 jobs:
-  verify:
-    runs-on: windows-latest
-    timeout-minutes: 20
+  lint-and-security:
+    name: Lint, Credential Scan & Dependency Audit
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: |
+          python -m venv .venv
+          grep -v '^win32-setctime==' backend/requirements.lock > /tmp/requirements-linux.lock
+          .venv/bin/python -m pip install --no-cache-dir -r /tmp/requirements-linux.lock -r tests/requirements-qa.txt
+      - run: .venv/bin/python -m ruff check backend tests
+      - run: .venv/bin/python -m tests.scan_credentials
+      - name: Dependency vulnerability check (non-blocking report or strict check)
+        run: .venv/bin/python -m pip_audit -r /tmp/requirements-linux.lock
+
+  backend-sqlite-and-evals:
+    name: Backend SQLite, Coverage & Deterministic AI Evals
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: |
+          python -m venv .venv
+          grep -v '^win32-setctime==' backend/requirements.lock > /tmp/requirements-linux.lock
+          .venv/bin/python -m pip install --no-cache-dir -r /tmp/requirements-linux.lock -r tests/requirements-qa.txt
+      - run: |
+          .venv/bin/python -m coverage run -m pytest -v -o faulthandler_timeout=90 tests
+          .venv/bin/python -m coverage report --show-missing
+
+  backend-postgres16:
+    name: PostgreSQL 16 Concurrency, RBAC & Mutation Suite
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: aster
+          POSTGRES_PASSWORD: aster_ci_password
+          POSTGRES_DB: aster
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd="pg_isready -U aster -d aster"
+          --health-interval=5s
+          --health-timeout=5s
+          --health-retries=10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: |
+          python -m venv .venv
+          grep -v '^win32-setctime==' backend/requirements.lock > /tmp/requirements-linux.lock
+          .venv/bin/python -m pip install --no-cache-dir -r /tmp/requirements-linux.lock -r tests/requirements-qa.txt
+      - env:
+          ASTER_PG_TEST_URL: postgres://aster:aster_ci_password@127.0.0.1:5432/aster
+        run: |
+          .venv/bin/python -m pytest -v -o faulthandler_timeout=90 \
+            tests/test_postgres_concurrency.py \
+            tests/test_a1_1_hardening.py \
+            tests/test_a2_1_hardening.py \
+            tests/test_a4_reliability.py \
+            tests/test_a5_security_rbac.py \
+            tests/test_oracle.py
+          .venv/bin/python -m tests.mutations
+
+  frontend-unit-and-playwright:
+    name: Frontend Build, Unit Tests & Playwright E2E (Chromium)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
@@ -18,12 +98,23 @@ jobs:
           node-version: "24"
           cache: npm
           cache-dependency-path: frontend/package-lock.json
-      - run: python -m venv .venv
-      - run: .venv/Scripts/python -m pip install -r backend/requirements.lock -r tests/requirements-qa.txt
-      - run: npm --prefix frontend ci
-      - run: .venv/Scripts/ruff check backend tests
-      - run: .venv/Scripts/python -m pytest -v -o faulthandler_timeout=90 tests
-      - run: npm --prefix frontend run build
-      - run: npm --prefix frontend run test:unit
-      - run: .venv/Scripts/python -m tests.scan_credentials
-      - run: npm --prefix frontend test
+      - run: |
+          python -m venv .venv
+          grep -v '^win32-setctime==' backend/requirements.lock > /tmp/requirements-linux.lock
+          .venv/bin/python -m pip install --no-cache-dir -r /tmp/requirements-linux.lock -r tests/requirements-qa.txt
+          npm --prefix frontend ci
+          npm --prefix frontend run build
+          npm --prefix frontend run test:unit
+          npx --prefix frontend playwright install --with-deps chromium
+          ASTER_BROWSER=chromium npm --prefix frontend test
+
+  docker-build:
+    name: Multi-Stage Non-Root Docker Build
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - run: docker build -t aster:ci-verify .
+      - run: |
+          uid=$(docker run --rm --entrypoint id aster:ci-verify -u)
+          test "$uid" = "10001"
