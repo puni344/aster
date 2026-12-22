@@ -1,0 +1,99 @@
+services:
+  postgres:
+    image: postgres:16.16-alpine
+    environment:
+      POSTGRES_USER: ${ASTER_PG_USER:-aster}
+      POSTGRES_PASSWORD: ${ASTER_PG_PASSWORD:-aster_local_dev_pw}
+      POSTGRES_DB: ${ASTER_PG_DB:-aster}
+    ports:
+      - "127.0.0.1:${ASTER_PG_HOST_PORT:-15437}:5432"
+    volumes:
+      - aster_pg_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${ASTER_PG_USER:-aster} -d ${ASTER_PG_DB:-aster}"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+    deploy:
+      resources:
+        limits:
+          cpus: "1.0"
+          memory: 512M
+
+  aster-1:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      ASTER_BACKEND: postgres
+      DATABASE_URL: postgres://${ASTER_PG_USER:-aster}:${ASTER_PG_PASSWORD:-aster_local_dev_pw}@postgres:5432/${ASTER_PG_DB:-aster}
+      ASTER_INSTANCE_ID: aster-1
+      ASTER_PG_POOL_MIN: 1
+      ASTER_PG_POOL_MAX: 8
+      ASTER_PG_AUTO_MIGRATE: 1
+      ASTER_AUTH_MODE: ${ASTER_AUTH_MODE:-phone_confirmation_only}
+      ASTER_CALLER_SECRET: ${ASTER_CALLER_SECRET:-}
+      ELEVENLABS_API_KEY: ${ELEVENLABS_API_KEY:-offline}
+      GEMINI_API_KEY: ${GEMINI_API_KEY:-offline}
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request, sys; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:8000/api/ready', timeout=2).status == 200 else 1)"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
+    deploy:
+      resources:
+        limits:
+          cpus: "1.0"
+          memory: 768M
+
+  aster-2:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      ASTER_BACKEND: postgres
+      DATABASE_URL: postgres://${ASTER_PG_USER:-aster}:${ASTER_PG_PASSWORD:-aster_local_dev_pw}@postgres:5432/${ASTER_PG_DB:-aster}
+      ASTER_INSTANCE_ID: aster-2
+      ASTER_PG_POOL_MIN: 1
+      ASTER_PG_POOL_MAX: 8
+      ASTER_PG_AUTO_MIGRATE: 1
+      ASTER_AUTH_MODE: ${ASTER_AUTH_MODE:-phone_confirmation_only}
+      ASTER_CALLER_SECRET: ${ASTER_CALLER_SECRET:-}
+      ELEVENLABS_API_KEY: ${ELEVENLABS_API_KEY:-offline}
+      GEMINI_API_KEY: ${GEMINI_API_KEY:-offline}
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request, sys; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:8000/api/ready', timeout=2).status == 200 else 1)"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
+    deploy:
+      resources:
+        limits:
+          cpus: "1.0"
+          memory: 768M
+
+  nginx:
+    image: nginx:1.27-alpine
+    depends_on:
+      aster-1:
+        condition: service_healthy
+      aster-2:
+        condition: service_healthy
+    ports:
+      - "127.0.0.1:18080:80"
+    volumes:
+      - ./deploy/nginx.conf:/etc/nginx/nginx.conf:ro
+    deploy:
+      resources:
+        limits:
+          cpus: "0.5"
+          memory: 128M
+
+volumes:
+  aster_pg_data:

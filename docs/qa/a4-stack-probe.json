@@ -1,0 +1,83 @@
+{
+  "replicas": {
+    "non_root_uid": 10001,
+    "replicas_seen": [
+      "aster-1",
+      "aster-2"
+    ]
+  },
+  "webrtc_sticky_routing": {
+    "owner_replica": "aster-1",
+    "non_owner_status": 404,
+    "sticky_patch_status": 200
+  },
+  "sse_and_failover": {
+    "sse_first_event_by_replica": {
+      "aster-1": 1,
+      "aster-2": 1
+    },
+    "ready_during_pg_pause": 503,
+    "outage_detection_ms": 1511.31,
+    "pg_recovery_ms": 34.41
+  },
+  "backup_restore": {
+    "restore_oracle_ok": true,
+    "restored_confirmed_count": 15
+  },
+  "simulated_voice_pg_benchmark": {
+    "workload": "simulated_voice_sessions_pg16",
+    "sessions": 40,
+    "workers": 8,
+    "handled_cleanly": 40,
+    "sessions_per_sec": 40.36,
+    "p50_ms": 186.56,
+    "p95_ms": 445.51,
+    "p99_ms": 490.61
+  },
+  "container_stats": [
+    {
+      "BlockIO": "0B / 0B",
+      "CPUPerc": "0.30%",
+      "Container": "fb6624d0c43bbc14d632e7ae7c6989c0c4bb0658b2b6dbff0dfc4f2f81028edd",
+      "ID": "fb6624d0c43b",
+      "MemPerc": "18.49%",
+      "MemUsage": "142MiB / 768MiB",
+      "Name": "aster-aster-2-1",
+      "NetIO": "58kB / 39.5kB",
+      "PIDs": "20"
+    },
+    {
+      "BlockIO": "0B / 0B",
+      "CPUPerc": "0.30%",
+      "Container": "55ea676fd705fc504e953cd07d6610e0658060547e99eccdfac395bc7b71e932",
+      "ID": "55ea676fd705",
+      "MemPerc": "20.14%",
+      "MemUsage": "154.6MiB / 768MiB",
+      "Name": "aster-aster-1-1",
+      "NetIO": "83.1kB / 54.7kB",
+      "PIDs": "19"
+    },
+    {
+      "BlockIO": "0B / 4.1kB",
+      "CPUPerc": "0.00%",
+      "Container": "0f1a6c7472d3958ca29221bda5e45507ee348c836214facb006b1b5f2ecfee73",
+      "ID": "0f1a6c7472d3",
+      "MemPerc": "9.14%",
+      "MemUsage": "11.7MiB / 128MiB",
+      "Name": "aster-nginx-1",
+      "NetIO": "69.4kB / 77.1kB",
+      "PIDs": "13"
+    },
+    {
+      "BlockIO": "516kB / 20.9MB",
+      "CPUPerc": "0.03%",
+      "Container": "289f4bf4a4aee6218ab5ce2c18c3a4b0e4a062facfd1ef370cf74d3242560295",
+      "ID": "289f4bf4a4ae",
+      "MemPerc": "8.44%",
+      "MemUsage": "43.23MiB / 512MiB",
+      "Name": "aster-postgres-1",
+      "NetIO": "643kB / 1.07MB",
+      "PIDs": "8"
+    }
+  ]
+}

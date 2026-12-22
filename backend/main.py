@@ -9,7 +9,7 @@ from pathlib import Path
 
 from dotenv import load_dotenv
 from fastapi import FastAPI, HTTPException, Query, Request
-from fastapi.responses import JSONResponse, StreamingResponse
+from fastapi.responses import JSONResponse, PlainTextResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from loguru import logger
 from pydantic import BaseModel, Field
@@ -17,6 +17,13 @@ from pydantic import BaseModel, Field
 from .clinic import clinic_now
 from .factory import create_clinic_from_env
 from .lifecycle import CallState, SessionRegistry, VoiceTelemetry, VoiceTimeouts
+from .observability import (
+    HttpMetrics,
+    correlation_middleware,
+    instance_id,
+    parse_ice_servers_from_env,
+    structured_log,
+)
 from .store import verify_caller_token
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -55,6 +62,9 @@ async def lifespan(app):
     timeouts = VoiceTimeouts.from_env()
     app.state.timeouts = timeouts
     app.state.telemetry = VoiceTelemetry()
+    app.state.http_metrics = HttpMetrics()
+    app.state.shutting_down = False
+    app.state.ice_servers = parse_ice_servers_from_env()
     app.state.registry = SessionRegistry(
         telemetry=app.state.telemetry,
         reconnect_grace_secs=timeouts.reconnect_grace_secs,
@@ -64,33 +74,96 @@ async def lifespan(app):
     app.state.handler = None
     app.state.calls = set()
     app.state.pc_owners = {}
+    structured_log("info", "startup.complete", backend=app.state.clinic.backend.backend_name)
     try:
         yield
     finally:
+        app.state.shutting_down = True
+        structured_log("info", "shutdown.draining")
         await app.state.registry.cleanup_all()
         if app.state.handler:
-            await app.state.handler.close()
+            with suppress(asyncio.TimeoutError, OSError, RuntimeError):
+                await asyncio.wait_for(app.state.handler.close(), timeout=timeouts.cleanup_secs)
         tasks = list(app.state.calls)
         for task in tasks:
             task.cancel()
         await asyncio.gather(*tasks, return_exceptions=True)
         app.state.pc_owners.clear()
         app.state.clinic.close()
+        structured_log("info", "shutdown.complete")
 
 
 app = FastAPI(title="Aster Reception", lifespan=lifespan)
 
 
+@app.middleware("http")
+async def _attach_observability(request: Request, call_next):
+    metrics = getattr(app.state, "http_metrics", None)
+    if metrics is None:
+        metrics = HttpMetrics()
+        app.state.http_metrics = metrics
+    return await correlation_middleware(request, call_next, metrics)
+
+
+@app.get("/api/health")
+async def health():
+    return {
+        "status": "draining" if getattr(app.state, "shutting_down", False) else "live",
+        "instance": instance_id(),
+    }
+
+
 @app.get("/api/ready")
 async def ready():
-    status = await asyncio.to_thread(app.state.clinic.health_check)
-    return JSONResponse(status, status_code=200 if status.get("ok") else 503)
+    if getattr(app.state, "shutting_down", False):
+        return JSONResponse(
+            {"ok": False, "reason": "shutting_down", "instance": instance_id()},
+            status_code=503,
+        )
+    try:
+        status = await asyncio.wait_for(
+            asyncio.to_thread(app.state.clinic.health_check),
+            timeout=1.5,
+        )
+    except Exception as exc:  # noqa: BLE001
+        status = {"ok": False, "error": type(exc).__name__}
+    return JSONResponse(
+        {**status, "instance": instance_id()},
+        status_code=200 if status.get("ok") else 503,
+    )
 
 
 @app.get("/api/metrics")
 async def metrics(request: Request):
     _resolve_caller_principal(request)
-    return app.state.telemetry.snapshot(active_calls=app.state.registry.active_count())
+    snap = app.state.telemetry.snapshot(active_calls=app.state.registry.active_count())
+    http_m = getattr(app.state, "http_metrics", None)
+    if http_m is not None:
+        snap["http"] = http_m.snapshot()
+    snap["instance"] = instance_id()
+    return snap
+
+
+@app.get("/api/metrics/prometheus")
+async def metrics_prometheus(request: Request):
+    _resolve_caller_principal(request)
+    snap = app.state.telemetry.snapshot(active_calls=app.state.registry.active_count())
+    try:
+        db_ok = bool((await asyncio.to_thread(app.state.clinic.health_check)).get("ok"))
+    except Exception:  # noqa: BLE001
+        db_ok = False
+    http_m = getattr(app.state, "http_metrics", None) or HttpMetrics()
+    body = http_m.render_prometheus(
+        snap, db_ok=db_ok, shutting_down=bool(getattr(app.state, "shutting_down", False))
+    )
+    return PlainTextResponse(body, media_type="text/plain; version=0.0.4")
+
+
+@app.get("/api/rtc-config")
+async def rtc_config(request: Request):
+    _resolve_caller_principal(request)
+    servers = list(getattr(app.state, "ice_servers", []))
+    return {"iceServers": servers, "instance": instance_id()}
 
 
 @app.get("/api/dashboard")
@@ -190,7 +263,9 @@ async def offer(body: Offer, request: Request):
 
     timeouts = getattr(app.state, "timeouts", None) or VoiceTimeouts.from_env()
     if not app.state.handler:
-        app.state.handler = SmallWebRTCRequestHandler(ice_servers=[])
+        app.state.handler = SmallWebRTCRequestHandler(
+            ice_servers=list(getattr(app.state, "ice_servers", []))
+        )
 
     params = inspect.signature(build_call).parameters
     var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
