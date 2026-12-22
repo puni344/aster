@@ -27,7 +27,7 @@ from pipecat.processors.aggregators.llm_response_universal import (
     LLMContextAggregatorPair,
     LLMUserAggregatorParams,
 )
-from pipecat.processors.frame_processor import FrameProcessor
+from pipecat.processors.frame_processor import FrameDirection, FrameProcessor
 from pipecat.processors.frameworks.rtvi import RTVIProcessor
 from pipecat.services.elevenlabs.stt import ElevenLabsRealtimeSTTService
 from pipecat.services.elevenlabs.tts import ElevenLabsTTSService
@@ -126,10 +126,11 @@ class SpokenIdentity(FrameProcessor):
         await super().process_frame(frame, direction)
         sid = self.session.session_id if self.session is not None else None
         if isinstance(frame, InterruptionFrame):
-            new_turn = self.state.interrupt("barge_in")
-            if self.session is not None:
-                self.session.touch()
-            self.telemetry.record("turn.interrupted", session_id=sid, turn_id=new_turn)
+            if direction == FrameDirection.DOWNSTREAM:
+                new_turn = self.state.interrupt("barge_in")
+                if self.session is not None:
+                    self.session.touch()
+                self.telemetry.record("turn.interrupted", session_id=sid, turn_id=new_turn)
             await self.push_frame(frame, direction)
             return
         if isinstance(frame, InterimTranscriptionFrame):

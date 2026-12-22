@@ -39,12 +39,12 @@ PG_URL = get_pg_test_url()
 # ---------------------------------------------------------------------------
 @pytest.mark.skipif(not PG_URL, reason="ASTER_PG_TEST_URL / TEST_DATABASE_URL not set")
 def test_pg_migration_timeout_isolation_and_failed_migration_recovery(tmp_path):
-    # Copy real migrations and add a 005 migration exceeding runtime 25ms timeout
+    # Copy real migrations and add a trailing 099 migration exceeding runtime 25ms timeout
     mig_dir = tmp_path / "migs"
     mig_dir.mkdir()
     for p in sorted(MIGRATIONS_DIR.glob("*.sql")):
         (mig_dir / p.name).write_text(p.read_text(encoding="utf-8"), encoding="utf-8")
-    (mig_dir / "005_slow_ddl.sql").write_text(
+    (mig_dir / "099_slow_ddl.sql").write_text(
         "SELECT pg_sleep(0.08);\nCREATE TABLE IF NOT EXISTS migration_probe (id INTEGER PRIMARY KEY);\n",
         encoding="utf-8",
     )
@@ -78,7 +78,7 @@ def test_pg_migration_timeout_isolation_and_failed_migration_recovery(tmp_path):
     bad_dir.mkdir()
     for p in sorted(MIGRATIONS_DIR.glob("*.sql")):
         (bad_dir / p.name).write_text(p.read_text(encoding="utf-8"), encoding="utf-8")
-    (bad_dir / "005_fail.sql").write_text(
+    (bad_dir / "099_fail.sql").write_text(
         "CREATE TABLE should_rollback (id INTEGER PRIMARY KEY);\nSELECT 1 / 0;\n",
         encoding="utf-8",
     )
@@ -96,14 +96,14 @@ def test_pg_migration_timeout_isolation_and_failed_migration_recovery(tmp_path):
             broken.init()
         with psycopg.connect(dsn, autocommit=True) as conn:
             ver = conn.execute("SELECT MAX(version) FROM schema_migrations").fetchone()[0]
-            assert ver == 4
+            assert ver == 5
             exists = conn.execute("SELECT to_regclass('public.should_rollback')").fetchone()[0]
             assert exists is None
             assert conn.execute("SELECT pg_try_advisory_lock(%s)", (MIGRATION_LOCK_KEY,)).fetchone()[0] is True
             conn.execute("SELECT pg_advisory_unlock(%s)", (MIGRATION_LOCK_KEY,))
 
-        # Fix migration 005 and re-initialize against the same database
-        (bad_dir / "005_fail.sql").write_text(
+        # Fix migration 099 and re-initialize against the same database
+        (bad_dir / "099_fail.sql").write_text(
             "CREATE TABLE IF NOT EXISTS should_rollback (id INTEGER PRIMARY KEY);\n",
             encoding="utf-8",
         )
@@ -117,7 +117,7 @@ def test_pg_migration_timeout_isolation_and_failed_migration_recovery(tmp_path):
         )
         repaired.init()
         try:
-            assert repaired.health_check()["schema_version"] == 5
+            assert repaired.health_check()["schema_version"] == 99
             assert verify_postgres_persisted_state(dsn)["ok"] is True
         finally:
             repaired.close()

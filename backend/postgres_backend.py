@@ -22,7 +22,7 @@ MIGRATIONS_DIR = Path(__file__).resolve().parent / "migrations"
 MIGRATION_LOCK_KEY = 739104218
 
 VISITS = (
-    "SELECT a.reference, a.status, a.phone, s.start, s.id AS slot_id, d.name, d.specialty "
+    "SELECT a.reference, a.status, a.phone, a.clinic_id, s.doctor AS doctor_id, s.start, s.id AS slot_id, d.name, d.specialty "
     "FROM appointments a JOIN slots s ON a.slot_id = s.id JOIN doctors d ON s.doctor = d.id"
 )
 
@@ -166,11 +166,23 @@ def _latest_pg_receipt(
     phone: str,
     *,
     owner_principal: str | None = None,
+    clinic_id: str | None = "clinic-default",
+    staff_override: bool = False,
 ) -> dict[str, Any] | None:
-    cur.execute(
-        VISITS + " WHERE a.reference = %s AND a.phone = %s AND a.owner_principal IS NOT DISTINCT FROM %s",
-        (reference, phone, owner_principal),
-    )
+    clinic_clause = "" if clinic_id == "*" or clinic_id is None else " AND a.clinic_id = %s"
+    clinic_args: tuple[Any, ...] = () if clinic_id == "*" or clinic_id is None else (clinic_id,)
+    if staff_override:
+        cur.execute(
+            VISITS + " WHERE a.reference = %s AND a.phone = %s" + clinic_clause,
+            (reference, phone, *clinic_args),
+        )
+    else:
+        cur.execute(
+            VISITS
+            + " WHERE a.reference = %s AND a.phone = %s AND a.owner_principal IS NOT DISTINCT FROM %s"
+            + clinic_clause,
+            (reference, phone, owner_principal, *clinic_args),
+        )
     row = cur.fetchone()
     if not row:
         return None
@@ -289,15 +301,18 @@ class PostgresClinicBackend:
         except (StorageUnavailableError, psycopg.Error, OSError) as exc:
             return {"ok": False, "backend": self.backend_name, "error": str(exc)}
 
-    def ensure_day_slots(self, day, hours, zone, doctors, now_fn) -> None:
+    def ensure_day_slots(
+        self, day, hours, zone, doctors, now_fn, *, clinic_id: str = "clinic-default"
+    ) -> None:
         if not now_fn().date() <= day <= now_fn().date() + timedelta(days=30):
             return
         day_start = datetime.combine(day, time(0, 0), zone)
         day_end = day_start + timedelta(days=1)
+        prefix = "" if clinic_id == "clinic-default" else f"{clinic_id}:"
         with self._connection() as conn, conn.transaction(), conn.cursor() as cur:
             cur.execute(
-                "SELECT 1 FROM slots WHERE start >= %s AND start < %s LIMIT 1",
-                (day_start, day_end),
+                "SELECT 1 FROM slots WHERE clinic_id = %s AND start >= %s AND start < %s LIMIT 1",
+                (clinic_id, day_start, day_end),
             )
             if cur.fetchone():
                 return
@@ -305,19 +320,26 @@ class PostgresClinicBackend:
             for index, (doctor, _, _, _) in enumerate(doctors):
                 for hour in hours:
                     start = datetime.combine(day, time(hour, (index % 3) * 10), zone)
-                    rows.append((f"{doctor}-{day}-{hour}", doctor, start))
+                    rows.append((f"{prefix}{doctor}-{day}-{hour}", doctor, start, clinic_id))
             rows.sort(key=lambda item: item[0])
             cur.executemany(
-                "INSERT INTO slots(id, doctor, start) VALUES (%s, %s, %s) ON CONFLICT (id) DO NOTHING",
+                "INSERT INTO slots(id, doctor, start, clinic_id) VALUES (%s, %s, %s, %s) ON CONFLICT (id) DO NOTHING",
                 rows,
             )
 
     def fetch_snapshot_rows(
-        self, day, now_iso: str, *, owner_principal: str | None = None
+        self,
+        day,
+        now_iso: str,
+        *,
+        owner_principal: str | None = None,
+        clinic_id: str | None = "clinic-default",
+        doctor_id: str | None = None,
     ) -> dict[str, Any]:
         now_dt = datetime.fromisoformat(now_iso)
         day_start = datetime.combine(day, time(0, 0), ZONE)
         day_end = day_start + timedelta(days=1)
+        slot_clinic = "clinic-default" if not clinic_id or clinic_id == "*" else clinic_id
         with self._connection() as conn, conn.transaction(), conn.cursor() as cur:
             cur.execute("SELECT id, name, specialty, duration FROM doctors ORDER BY id ASC")
             # Preserve deterministic DOCTORS order in snapshot matching SQLite order
@@ -334,22 +356,28 @@ class PostgresClinicBackend:
                         END AS status
                     FROM slots s
                     LEFT JOIN appointments a ON a.slot_id = s.id AND a.status = 'Confirmed'
-                    WHERE s.doctor = %s AND s.start >= %s AND s.start < %s
+                    WHERE s.doctor = %s AND s.clinic_id = %s AND s.start >= %s AND s.start < %s
                     ORDER BY s.start ASC
                     """,
-                    (now_dt, doctor["id"], day_start, day_end),
+                    (now_dt, doctor["id"], slot_clinic, day_start, day_end),
                 )
                 doctor["slots"] = [
                     {"id": r["id"], "start": _iso_ist(r["start"]), "status": r["status"]}
                     for r in cur.fetchall()
                 ]
+            clauses: list[str] = []
+            params: list[Any] = []
+            if clinic_id and clinic_id != "*":
+                clauses.append("a.clinic_id = %s")
+                params.append(clinic_id)
             if owner_principal is not None:
-                cur.execute(
-                    VISITS + " WHERE a.owner_principal = %s ORDER BY s.start ASC, a.created ASC",
-                    (owner_principal,),
-                )
-            else:
-                cur.execute(VISITS + " ORDER BY s.start ASC, a.created ASC")
+                clauses.append("a.owner_principal = %s")
+                params.append(owner_principal)
+            if doctor_id is not None:
+                clauses.append("s.doctor = %s")
+                params.append(doctor_id)
+            where_sql = (" WHERE " + " AND ".join(clauses)) if clauses else ""
+            cur.execute(VISITS + where_sql + " ORDER BY s.start ASC, a.created ASC", tuple(params))
             visits = [_mask_pg_visit(r) for r in cur.fetchall()]
             cur.execute("SELECT COALESCE(MAX(id), 0) AS rev FROM events")
             revision = int(cur.fetchone()["rev"])
@@ -378,14 +406,21 @@ class PostgresClinicBackend:
             ]
 
     def changes_for_principal(
-        self, after: int, owner_principal: str
+        self,
+        after: int,
+        owner_principal: str | None,
+        *,
+        clinic_id: str | None = "clinic-default",
+        doctor_id: str | None = None,
     ) -> tuple[list[dict[str, Any]], int]:
         with self._connection() as conn, conn.cursor() as cur:
             cur.execute(
                 """
-                SELECT e.id, e.reference, e.status, e.created, a.owner_principal AS _owner
+                SELECT e.id, e.reference, e.status, e.created, e.clinic_id,
+                       a.owner_principal AS _owner, s.doctor AS _doctor
                 FROM events e
                 LEFT JOIN appointments a ON a.reference = e.reference
+                LEFT JOIN slots s ON s.id = a.slot_id
                 WHERE e.id > %s
                 ORDER BY e.id ASC
                 LIMIT 100
@@ -394,23 +429,158 @@ class PostgresClinicBackend:
             )
             rows = cur.fetchall()
             cursor = int(rows[-1]["id"]) if rows else after
-            filtered = [
-                {
-                    "id": int(r["id"]),
-                    "reference": r["reference"],
-                    "status": r["status"],
-                    "created": _iso_ist(r["created"]),
-                }
-                for r in rows
-                if r["_owner"] == owner_principal
-            ]
+            filtered = []
+            for r in rows:
+                if clinic_id and clinic_id != "*" and (r["clinic_id"] or "clinic-default") != clinic_id:
+                    continue
+                if owner_principal is not None and r["_owner"] != owner_principal:
+                    continue
+                if doctor_id is not None and r["_doctor"] != doctor_id:
+                    continue
+                filtered.append(
+                    {
+                        "id": int(r["id"]),
+                        "reference": r["reference"],
+                        "status": r["status"],
+                        "created": _iso_ist(r["created"]),
+                        "clinic_id": r["clinic_id"] or "clinic-default",
+                    }
+                )
             return filtered, cursor
 
     def receipt(
-        self, reference: str, phone: str, *, owner_principal: str | None = None
+        self,
+        reference: str,
+        phone: str,
+        *,
+        owner_principal: str | None = None,
+        clinic_id: str | None = "clinic-default",
+        staff_override: bool = False,
     ) -> dict[str, Any] | None:
         with self._connection() as conn, conn.cursor() as cur:
-            return _latest_pg_receipt(cur, reference, phone, owner_principal=owner_principal)
+            return _latest_pg_receipt(
+                cur,
+                reference,
+                phone,
+                owner_principal=owner_principal,
+                clinic_id=clinic_id,
+                staff_override=staff_override,
+            )
+
+    def lookup_visit_by_reference(
+        self, reference: str, *, clinic_id: str | None = "clinic-default"
+    ) -> dict[str, Any] | None:
+        with self._connection() as conn, conn.cursor() as cur:
+            if clinic_id and clinic_id != "*":
+                cur.execute(
+                    "SELECT a.reference, a.phone, a.clinic_id, a.owner_principal, a.status, a.slot_id, s.doctor AS doctor_id "
+                    "FROM appointments a JOIN slots s ON a.slot_id = s.id WHERE a.reference = %s AND a.clinic_id = %s",
+                    (reference, clinic_id),
+                )
+            else:
+                cur.execute(
+                    "SELECT a.reference, a.phone, a.clinic_id, a.owner_principal, a.status, a.slot_id, s.doctor AS doctor_id "
+                    "FROM appointments a JOIN slots s ON a.slot_id = s.id WHERE a.reference = %s",
+                    (reference,),
+                )
+            row = cur.fetchone()
+            return dict(row) if row else None
+
+    def revoke_token(
+        self, jti: str, subject: str, clinic_id: str, revoked_at: str, expires_at: int
+    ) -> None:
+        with self._connection() as conn, conn.transaction(), conn.cursor() as cur:
+            cur.execute(
+                """
+                INSERT INTO revoked_tokens(jti, subject, clinic_id, revoked_at, expires_at)
+                VALUES (%s, %s, %s, %s, %s)
+                ON CONFLICT (jti) DO NOTHING
+                """,
+                (jti, subject, clinic_id, datetime.fromisoformat(revoked_at), int(expires_at)),
+            )
+
+    def is_token_revoked(self, jti: str) -> bool:
+        if not jti:
+            return False
+        with self._connection() as conn, conn.cursor() as cur:
+            cur.execute("SELECT 1 FROM revoked_tokens WHERE jti = %s", (jti,))
+            return cur.fetchone() is not None
+
+    def record_audit(
+        self,
+        *,
+        created: str,
+        clinic_id: str,
+        actor_subject: str,
+        actor_role: str,
+        action: str,
+        resource_ref: str | None,
+        outcome: str,
+        detail: str,
+    ) -> None:
+        with self._connection() as conn, conn.transaction(), conn.cursor() as cur:
+            cur.execute(
+                """
+                INSERT INTO audit_logs(created, clinic_id, actor_subject, actor_role, action, resource_ref, outcome, detail)
+                VALUES (%s, %s, %s, %s, %s, %s, %s, %s)
+                """,
+                (
+                    datetime.fromisoformat(created),
+                    clinic_id,
+                    actor_subject,
+                    actor_role,
+                    action,
+                    resource_ref,
+                    outcome,
+                    detail,
+                ),
+            )
+
+    def list_audit_logs(
+        self, *, clinic_id: str | None = None, limit: int = 100
+    ) -> list[dict[str, Any]]:
+        capped = max(1, min(int(limit), 500))
+        with self._connection() as conn, conn.cursor() as cur:
+            if clinic_id and clinic_id != "*":
+                cur.execute(
+                    """
+                    SELECT id, created, clinic_id, actor_subject, actor_role, action, resource_ref, outcome, detail
+                    FROM audit_logs
+                    WHERE clinic_id = %s
+                    ORDER BY id DESC
+                    LIMIT %s
+                    """,
+                    (clinic_id, capped),
+                )
+            else:
+                cur.execute(
+                    """
+                    SELECT id, created, clinic_id, actor_subject, actor_role, action, resource_ref, outcome, detail
+                    FROM audit_logs
+                    ORDER BY id DESC
+                    LIMIT %s
+                    """,
+                    (capped,),
+                )
+            return [
+                {
+                    "id": int(r["id"]),
+                    "created": _iso_ist(r["created"]),
+                    "clinic_id": r["clinic_id"],
+                    "actor_subject": r["actor_subject"],
+                    "actor_role": r["actor_role"],
+                    "action": r["action"],
+                    "resource_ref": r["resource_ref"],
+                    "outcome": r["outcome"],
+                    "detail": r["detail"],
+                }
+                for r in cur.fetchall()
+            ]
+
+    def list_clinics(self) -> list[dict[str, Any]]:
+        with self._connection() as conn, conn.cursor() as cur:
+            cur.execute("SELECT id, name, timezone FROM clinics ORDER BY id ASC")
+            return [dict(r) for r in cur.fetchall()]
 
     def lookup_request(self, request: str) -> dict[str, Any] | None:
         with self._connection() as conn, conn.cursor() as cur:
@@ -422,16 +592,35 @@ class PostgresClinicBackend:
             return json.loads(saved) if isinstance(saved, str) else dict(saved)
 
     def owned(
-        self, phone: str, now_iso: str, *, owner_principal: str | None = None
+        self,
+        phone: str,
+        now_iso: str,
+        *,
+        owner_principal: str | None = None,
+        clinic_id: str | None = "clinic-default",
+        staff_override: bool = False,
     ) -> list[dict[str, Any]]:
         now_dt = datetime.fromisoformat(now_iso)
+        clinic_clause = "" if clinic_id == "*" or clinic_id is None else " AND a.clinic_id = %s"
+        clinic_args: tuple[Any, ...] = () if clinic_id == "*" or clinic_id is None else (clinic_id,)
         with self._connection() as conn, conn.cursor() as cur:
-            cur.execute(
-                VISITS
-                + " WHERE a.phone = %s AND a.owner_principal IS NOT DISTINCT FROM %s"
-                + " AND a.status = 'Confirmed' AND s.start > %s ORDER BY s.start ASC",
-                (phone, owner_principal, now_dt),
-            )
+            if staff_override:
+                cur.execute(
+                    VISITS
+                    + " WHERE a.phone = %s AND a.status = 'Confirmed' AND s.start > %s"
+                    + clinic_clause
+                    + " ORDER BY s.start ASC",
+                    (phone, now_dt, *clinic_args),
+                )
+            else:
+                cur.execute(
+                    VISITS
+                    + " WHERE a.phone = %s AND a.owner_principal IS NOT DISTINCT FROM %s"
+                    + " AND a.status = 'Confirmed' AND s.start > %s"
+                    + clinic_clause
+                    + " ORDER BY s.start ASC",
+                    (phone, owner_principal, now_dt, *clinic_args),
+                )
             return [_mask_pg_visit(r) for r in cur.fetchall()]
 
     def mutate(
@@ -447,6 +636,8 @@ class PostgresClinicBackend:
         source: str | None = None,
         additional: bool = False,
         owner_principal: str | None = None,
+        clinic_id: str = "clinic-default",
+        staff_override: bool = False,
         make_reference: Any = None,
     ) -> dict[str, Any]:
         now_dt = datetime.fromisoformat(now_iso)
@@ -465,7 +656,9 @@ class PostgresClinicBackend:
                     cur,
                     original["reference"],
                     phone,
-                    owner_principal=owner_principal,
+                    owner_principal=saved.get("owner_principal", owner_principal),
+                    clinic_id=clinic_id,
+                    staff_override=staff_override,
                 )
                 if not current:
                     return {"error": "APPOINTMENT_NOT_FOUND"}
@@ -473,6 +666,7 @@ class PostgresClinicBackend:
                     return {"receipt": current}
                 return {"receipt": original}
 
+            record_owner = owner_principal
             previous_start = None
             if action in {"book", "move"}:
                 lock_ids = sorted({s for s in (target, source) if s})
@@ -483,29 +677,45 @@ class PostgresClinicBackend:
                     )
                     cur.fetchall()
                 cur.execute(
-                    "SELECT id, doctor, start FROM slots WHERE id = %s AND start > %s",
-                    (target, now_dt),
+                    "SELECT id, doctor, start FROM slots WHERE id = %s AND clinic_id = %s AND start > %s",
+                    (target, clinic_id, now_dt),
                 )
                 slot = cur.fetchone()
                 if not slot:
                     return {"error": "SLOT_UNAVAILABLE"}
                 cur.execute(
-                    "SELECT reference, phone, owner_principal FROM appointments WHERE slot_id = %s AND status = 'Confirmed' FOR UPDATE",
+                    "SELECT reference, phone, owner_principal, clinic_id FROM appointments WHERE slot_id = %s AND status = 'Confirmed' FOR UPDATE",
                     (target,),
                 )
                 taken = cur.fetchone()
 
                 if action == "move":
                     ref = reference
-                    cur.execute(
-                        VISITS
-                        + " WHERE a.reference = %s AND a.phone = %s AND a.owner_principal IS NOT DISTINCT FROM %s"
-                        + " AND a.status = 'Confirmed' AND s.start > %s FOR UPDATE OF a",
-                        (ref, phone, owner_principal, now_dt),
-                    )
+                    if staff_override:
+                        cur.execute(
+                            VISITS
+                            + " WHERE a.reference = %s AND a.phone = %s AND a.clinic_id = %s"
+                            + " AND a.status = 'Confirmed' AND s.start > %s FOR UPDATE OF a",
+                            (ref, phone, clinic_id, now_dt),
+                        )
+                    else:
+                        cur.execute(
+                            VISITS
+                            + " WHERE a.reference = %s AND a.phone = %s AND a.owner_principal IS NOT DISTINCT FROM %s AND a.clinic_id = %s"
+                            + " AND a.status = 'Confirmed' AND s.start > %s FOR UPDATE OF a",
+                            (ref, phone, owner_principal, clinic_id, now_dt),
+                        )
                     visit = cur.fetchone()
                     if not visit:
                         return {"error": "APPOINTMENT_NOT_FOUND"}
+                    if staff_override:
+                        cur.execute(
+                            "SELECT owner_principal FROM appointments WHERE reference = %s",
+                            (ref,),
+                        )
+                        owner_row = cur.fetchone()
+                        if owner_row is not None:
+                            record_owner = owner_row["owner_principal"]
                     changed = visit["slot_id"] != target
                     if changed and visit["slot_id"] != source:
                         return {
@@ -526,18 +736,29 @@ class PostgresClinicBackend:
                             return {"error": "SLOT_UNAVAILABLE"}
                 else:
                     if taken and (
-                        taken["phone"] != phone or taken["owner_principal"] != owner_principal
+                        taken["clinic_id"] != clinic_id
+                        or taken["phone"] != phone
+                        or (not staff_override and taken["owner_principal"] != owner_principal)
                     ):
                         return {"error": "SLOT_UNAVAILABLE"}
                     if not taken and not additional:
                         slot_day = _iso_ist(slot["start"])[:10]
-                        cur.execute(
-                            VISITS
-                            + " WHERE a.phone = %s AND a.owner_principal IS NOT DISTINCT FROM %s"
-                            + " AND a.status = 'Confirmed' AND s.doctor = %s"
-                            + " AND to_char(s.start AT TIME ZONE 'Asia/Kolkata', 'YYYY-MM-DD') = %s",
-                            (phone, owner_principal, slot["doctor"], slot_day),
-                        )
+                        if staff_override:
+                            cur.execute(
+                                VISITS
+                                + " WHERE a.phone = %s AND a.clinic_id = %s"
+                                + " AND a.status = 'Confirmed' AND s.doctor = %s"
+                                + " AND to_char(s.start AT TIME ZONE 'Asia/Kolkata', 'YYYY-MM-DD') = %s",
+                                (phone, clinic_id, slot["doctor"], slot_day),
+                            )
+                        else:
+                            cur.execute(
+                                VISITS
+                                + " WHERE a.phone = %s AND a.owner_principal IS NOT DISTINCT FROM %s AND a.clinic_id = %s"
+                                + " AND a.status = 'Confirmed' AND s.doctor = %s"
+                                + " AND to_char(s.start AT TIME ZONE 'Asia/Kolkata', 'YYYY-MM-DD') = %s",
+                                (phone, owner_principal, clinic_id, slot["doctor"], slot_day),
+                            )
                         existing = cur.fetchall()
                         if existing:
                             return {
@@ -551,31 +772,53 @@ class PostgresClinicBackend:
                         try:
                             with conn.transaction():
                                 cur.execute(
-                                    "INSERT INTO appointments(reference, slot_id, phone, owner_principal, status, created, cancelled) VALUES (%s, %s, %s, %s, 'Confirmed', %s, NULL)",
-                                    (ref, target, phone, owner_principal, now_dt),
+                                    "INSERT INTO appointments(reference, slot_id, phone, owner_principal, clinic_id, status, created, cancelled) VALUES (%s, %s, %s, %s, %s, 'Confirmed', %s, NULL)",
+                                    (ref, target, phone, owner_principal, clinic_id, now_dt),
                                 )
                         except psycopg.errors.UniqueViolation:
                             return {"error": "SLOT_UNAVAILABLE"}
+                    elif taken and staff_override:
+                        record_owner = taken["owner_principal"]
             elif action == "cancel":
                 ref = target
-                cur.execute(
-                    """
-                    SELECT a.reference
-                    FROM appointments a
-                    JOIN slots s ON a.slot_id = s.id
-                    WHERE a.reference = %s
-                      AND a.phone = %s
-                      AND a.owner_principal IS NOT DISTINCT FROM %s
-                      AND a.status = 'Confirmed'
-                      AND (%s::text IS NULL OR a.slot_id = %s)
-                      AND s.start > %s
-                    FOR UPDATE OF a
-                    """,
-                    (ref, phone, owner_principal, source, source, now_dt),
-                )
+                if staff_override:
+                    cur.execute(
+                        """
+                        SELECT a.reference, a.owner_principal
+                        FROM appointments a
+                        JOIN slots s ON a.slot_id = s.id
+                        WHERE a.reference = %s
+                          AND a.phone = %s
+                          AND a.clinic_id = %s
+                          AND a.status = 'Confirmed'
+                          AND (%s::text IS NULL OR a.slot_id = %s)
+                          AND s.start > %s
+                        FOR UPDATE OF a
+                        """,
+                        (ref, phone, clinic_id, source, source, now_dt),
+                    )
+                else:
+                    cur.execute(
+                        """
+                        SELECT a.reference, a.owner_principal
+                        FROM appointments a
+                        JOIN slots s ON a.slot_id = s.id
+                        WHERE a.reference = %s
+                          AND a.phone = %s
+                          AND a.owner_principal IS NOT DISTINCT FROM %s
+                          AND a.clinic_id = %s
+                          AND a.status = 'Confirmed'
+                          AND (%s::text IS NULL OR a.slot_id = %s)
+                          AND s.start > %s
+                        FOR UPDATE OF a
+                        """,
+                        (ref, phone, owner_principal, clinic_id, source, source, now_dt),
+                    )
                 target_row = cur.fetchone()
                 if not target_row:
                     return {"error": "APPOINTMENT_NOT_FOUND"}
+                if staff_override:
+                    record_owner = target_row["owner_principal"]
                 cur.execute(
                     "UPDATE appointments SET status = 'Cancelled', cancelled = %s WHERE reference = %s",
                     (now_dt, ref),
@@ -584,7 +827,14 @@ class PostgresClinicBackend:
             else:
                 raise ValueError("Unknown appointment action")
 
-            receipt = _latest_pg_receipt(cur, ref, phone, owner_principal=owner_principal)
+            receipt = _latest_pg_receipt(
+                cur,
+                ref,
+                phone,
+                owner_principal=record_owner,
+                clinic_id=clinic_id,
+                staff_override=staff_override,
+            )
             if previous_start:
                 receipt["previous_start"] = previous_start
             result = {"receipt": receipt}
@@ -600,14 +850,15 @@ class PostgresClinicBackend:
                     {
                         **result,
                         "signature": signature,
-                        "owner_principal": owner_principal,
+                        "owner_principal": record_owner,
+                        "clinic_id": clinic_id,
                     }
                 )
                 cur.execute(
                     """
                     WITH ev AS (
-                        INSERT INTO events(reference, status, created)
-                        VALUES (%s, %s, %s)
+                        INSERT INTO events(reference, status, created, clinic_id)
+                        VALUES (%s, %s, %s, %s)
                         RETURNING id
                     ),
                     req AS (
@@ -617,7 +868,7 @@ class PostgresClinicBackend:
                     )
                     SELECT id AS rev FROM ev
                     """,
-                    (ref, ev_status, now_dt, request, payload_json),
+                    (ref, ev_status, now_dt, clinic_id, request, payload_json),
                 )
                 receipt["revision"] = int(cur.fetchone()["rev"])
             else:
@@ -629,7 +880,8 @@ class PostgresClinicBackend:
                             {
                                 **result,
                                 "signature": signature,
-                                "owner_principal": owner_principal,
+                                "owner_principal": record_owner,
+                                "clinic_id": clinic_id,
                             }
                         ),
                     ),

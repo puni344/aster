@@ -25,15 +25,15 @@ CASES = [
     (
         "past slot guard",
         "sqlite_backend.py",
-        "WHERE id=? AND start>?",
-        "WHERE id=? AND start<>?",
+        "WHERE id=? AND clinic_id=? AND start>?",
+        "WHERE id=? AND clinic_id=? AND start<>?",
         "test_clinic.py::test_multiple_and_past",
     ),
     (
         "wrong cancellation owner",
         "sqlite_backend.py",
-        "WHERE reference=? AND phone=? AND owner_principal IS NULL",
-        "WHERE reference=? AND phone<>? AND owner_principal IS NULL",
+        "WHERE reference=? AND phone=? AND clinic_id=? AND owner_principal IS NULL",
+        "WHERE reference=? AND phone<>? AND clinic_id=? AND owner_principal IS NULL",
         "test_clinic.py::test_book_cancel_and_restart",
     ),
     (
@@ -149,6 +149,35 @@ CASES = [
         'ref != self.cancel_ref\n                        or visit["slot_id"] != self.cancel_slot\n                        or not self.cancel_ok',
         "not self.cancel_ok",
         "test_reschedule.py::test_changed_visit_invalidates_cancellation_consent",
+    ),
+    # A5 Security, RBAC, Multi-Clinic Isolation & Token Revocation Mutations
+    (
+        "a5 cross-clinic boundary bypass",
+        "rbac.py",
+        "return (principal.clinic_id or \"clinic-default\") == clinic_id",
+        "return True",
+        "test_a5_security_rbac.py::test_a5_rbac_matrix_five_roles_and_multi_clinic_isolation",
+    ),
+    (
+        "a5 token revocation check bypass",
+        "main.py",
+        "if clinic is not None and principal.jti and clinic.is_token_revoked(principal.jti):",
+        "if False:",
+        "test_a5_security_rbac.py::test_a5_demo_login_cookie_logout_and_rate_limiting",
+    ),
+    (
+        "a5 doctor read-only mutation guard bypass",
+        "clinic.py",
+        "if is_mutation and role == \"doctor\":",
+        "if False:",
+        "test_a5_security_rbac.py::test_a5_rbac_matrix_five_roles_and_multi_clinic_isolation",
+    ),
+    (
+        "a5 audit permission check bypass",
+        "rbac.py",
+        "if not has_permission(principal, permission):",
+        "if False:",
+        "test_a5_security_rbac.py::test_a5_rbac_matrix_five_roles_and_multi_clinic_isolation",
     ),
 ]
 

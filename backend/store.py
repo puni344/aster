@@ -6,6 +6,7 @@ import base64
 import hashlib
 import hmac
 import json
+import secrets
 import time
 from dataclasses import dataclass
 from typing import Any, Protocol
@@ -34,6 +35,9 @@ class CallerPrincipal:
     authorized_phones: frozenset[str] = frozenset()
     role: str = "patient"
     expires_at: int | None = None
+    clinic_id: str = "clinic-default"
+    doctor_id: str | None = None
+    jti: str = ""
 
     def is_expired(self, now_epoch: int | None = None) -> bool:
         if self.expires_at is None:
@@ -44,9 +48,16 @@ class CallerPrincipal:
     def permits_phone(self, phone: str, *, now_epoch: int | None = None) -> bool:
         if not self.subject or self.is_expired(now_epoch):
             return False
+        if self.role in {"desk", "receptionist", "clinic_admin", "platform_admin"}:
+            return True
         if not self.authorized_phones:
             return False
         return phone in self.authorized_phones
+
+
+VALID_TOKEN_ROLES = frozenset(
+    {"patient", "desk", "receptionist", "doctor", "clinic_admin", "platform_admin"}
+)
 
 
 def sign_caller_token(
@@ -57,16 +68,24 @@ def sign_caller_token(
     role: str = "patient",
     ttl_seconds: int = 900,
     now_epoch: int | None = None,
+    clinic_id: str = "clinic-default",
+    doctor_id: str | None = None,
+    jti: str | None = None,
 ) -> str:
-    """Create an HMAC-SHA256 caller token for signaling authentication."""
+    """Create an HMAC-SHA256 caller token for signaling and REST authentication."""
     now = int(time.time()) if now_epoch is None else int(now_epoch)
     payload: dict[str, Any] = {
         "sub": subject,
         "phones": sorted(set(phones)),
         "exp": now + int(ttl_seconds),
+        "jti": jti or secrets.token_hex(12),
     }
     if role != "patient":
         payload["role"] = role
+    if clinic_id != "clinic-default":
+        payload["clinic"] = clinic_id
+    if doctor_id:
+        payload["doc"] = doctor_id
     raw = json.dumps(payload, separators=(",", ":"), sort_keys=True).encode("utf-8")
     b64 = base64.urlsafe_b64encode(raw).decode("ascii").rstrip("=")
     sig = hmac.new(secret.encode("utf-8"), b64.encode("ascii"), hashlib.sha256).hexdigest()
@@ -94,6 +113,9 @@ def verify_caller_token(
     phones = payload.get("phones")
     exp = payload.get("exp")
     role = payload.get("role", "patient")
+    clinic_id = payload.get("clinic", "clinic-default")
+    doctor_id = payload.get("doc")
+    jti = payload.get("jti", "")
     now = int(time.time()) if now_epoch is None else int(now_epoch)
     if (
         not isinstance(sub, str)
@@ -103,7 +125,11 @@ def verify_caller_token(
         or isinstance(exp, bool)
         or not isinstance(exp, int)
         or exp < now
-        or role not in {"patient", "desk"}
+        or role not in VALID_TOKEN_ROLES
+        or not isinstance(clinic_id, str)
+        or not clinic_id.strip()
+        or (doctor_id is not None and not isinstance(doctor_id, str))
+        or not isinstance(jti, str)
     ):
         return None
     return CallerPrincipal(
@@ -111,6 +137,9 @@ def verify_caller_token(
         authorized_phones=frozenset(phones),
         role=role,
         expires_at=exp,
+        clinic_id=clinic_id.strip(),
+        doctor_id=doctor_id,
+        jti=jti,
     )
 
 

@@ -496,7 +496,15 @@ class Conversation:
                     k: arguments.get(k, "")
                     for k in ("doctor", "specialty", "date", "preferred_time")
                 }
-            result = self.clinic.available(**avail_args)
+                clinic_scope = (
+                    self.principal.clinic_id
+                    if self.principal is not None and getattr(self.principal, "clinic_id", None)
+                    else "clinic-default"
+                )
+            try:
+                result = self.clinic.available(**avail_args, clinic_id=clinic_scope)
+            except TypeError:
+                result = self.clinic.available(**avail_args)
             with self._lock:
                 for k in ("slots", "alternatives"):
                     for s in result.get(k, []):

@@ -22,7 +22,8 @@ export function Call({
     [muted, setMuted] = useState(false);
   const [lines, setLines] = useState<Line[]>([]),
     [partial, setPartial] = useState(""),
-    [botDraft, setBotDraft] = useState("");
+    [botDraft, setBotDraft] = useState(""),
+    [interruptedBanner, setInterruptedBanner] = useState(false);
   const [receipts, setReceipts] = useState<Visit[]>([]),
     [identity, setIdentity] = useState("Caller");
   const [since, setSince] = useState(0),
@@ -197,10 +198,20 @@ export function Call({
             onLocalAudioLevel: level,
             onRemoteAudioLevel: level,
             onBotStartedSpeaking: () => {
-              if (ok()) setStatus("Receptionist speaking");
+              if (ok()) {
+                setInterruptedBanner(false);
+                setStatus("Receptionist speaking");
+              }
             },
             onBotStoppedSpeaking: () => {
               if (ok()) setStatus("Listening");
+            },
+            onUserStartedSpeaking: () => {
+              if (ok()) {
+                setStatus((prev) =>
+                  prev === "Receptionist speaking" ? "Interrupted · Listening" : "Listening",
+                );
+              }
             },
             onUserInput: (d) => {
               if (!ok()) return;
@@ -242,6 +253,7 @@ export function Call({
                   text: d.text,
                   interrupted: d.interrupted,
                 };
+                if (d.interrupted) setInterruptedBanner(true);
                 setBotDraft("");
                 setLines((old) => [...old, line]);
               }
@@ -326,7 +338,7 @@ export function Call({
       </header>
       <div className="callIdentity">
         <h2>Aster Reception</h2>
-        <p role="status">
+        <p role="status" aria-live="polite">
           {status}{" "}
           {since
             ? " · " +
@@ -335,6 +347,9 @@ export function Call({
               String(elapsed % 60).padStart(2, "0")
             : ""}
         </p>
+        {interruptedBanner && (
+          <small className="bargeBadge">Barge-in detected · waiting for caller</small>
+        )}
         {since > 0 && (
           <>
             <small>{identity}</small>
