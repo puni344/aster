@@ -51,6 +51,16 @@ export interface RbacMatrix {
   isolation: Record<string, string>;
 }
 
+export function csrfHeaders(): Record<string, string> {
+  if (typeof document === "undefined") return {};
+  const match = document.cookie
+    .split("; ")
+    .find((row) => row.startsWith("aster_csrf="));
+  if (!match) return {};
+  const token = decodeURIComponent(match.split("=").slice(1).join("="));
+  return token ? { "X-CSRF-Token": token } : {};
+}
+
 export function acceptReceipt(seen: Map<string, number>, receipt: Pick<Visit, "reference" | "revision">) {
   if (receipt.revision === undefined) return true;
   const last = seen.get(receipt.reference) ?? -1;

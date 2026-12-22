@@ -1,4 +1,5 @@
 import asyncio
+import hmac
 import inspect
 import json
 import os
@@ -37,6 +38,7 @@ from .security import (
     SYNTHETIC_ACCOUNTS,
     SlidingWindowRateLimiter,
     authenticate_synthetic_account,
+    is_demo_login_enabled,
     redact_sensitive_text,
 )
 from .store import CallerPrincipal, verify_caller_token
@@ -47,6 +49,23 @@ logger.remove()
 logger.add(sys.stderr, level="WARNING", diagnose=False, backtrace=False)
 
 SESSION_COOKIE_NAME = "aster_session"
+CSRF_COOKIE_NAME = "aster_csrf"
+
+
+def _is_https_request(request: Request) -> bool:
+    if os.getenv("ASTER_SECURE_COOKIES", "").strip().lower() in {"1", "true", "yes"}:
+        return True
+    proto = request.headers.get("x-forwarded-proto", "").split(",")[0].strip().lower()
+    return proto == "https" or request.url.scheme == "https"
+
+
+def _assert_cookie_csrf(request: Request) -> None:
+    if request.method.upper() not in {"POST", "PUT", "PATCH", "DELETE"}:
+        return
+    cookie_tok = request.cookies.get(CSRF_COOKIE_NAME, "").strip()
+    header_tok = request.headers.get("x-csrf-token", "").strip()
+    if not cookie_tok or not header_tok or not hmac.compare_digest(cookie_tok, header_tok):
+        raise HTTPException(403, "CSRF validation failed for cookie-authenticated session")
 
 
 def missing():
@@ -56,7 +75,10 @@ def missing():
 
 
 def _signing_secret(*, allow_ephemeral: bool = False) -> str:
-    env_secret = os.getenv("ASTER_CALLER_SECRET", "").strip()
+    env_secret = (
+        os.getenv("ASTER_CALLER_SECRET", "").strip()
+        or os.getenv("ASTER_SESSION_SECRET", "").strip()
+    )
     if env_secret:
         return env_secret
     if not allow_ephemeral:
@@ -68,35 +90,42 @@ def _signing_secret(*, allow_ephemeral: bool = False) -> str:
     return ephemeral
 
 
-def _extract_raw_token(request: Request) -> str:
+def _extract_raw_token(request: Request) -> tuple[str, bool]:
     auth = request.headers.get("authorization", "")
     if auth.lower().startswith("bearer "):
-        return auth.split(" ", 1)[1].strip()
+        return auth.split(" ", 1)[1].strip(), False
     header_tok = request.headers.get("x-caller-token", "").strip()
     if header_tok:
-        return header_tok
-    return request.cookies.get(SESSION_COOKIE_NAME, "").strip()
+        return header_tok, False
+    cookie_tok = request.cookies.get(SESSION_COOKIE_NAME, "").strip()
+    return cookie_tok, bool(cookie_tok)
 
 
 def _resolve_caller_principal(request: Request) -> CallerPrincipal | None:
     auth_mode = os.getenv("ASTER_AUTH_MODE", "phone_confirmation_only").strip().lower()
-    env_secret = os.getenv("ASTER_CALLER_SECRET", "").strip()
-    token = _extract_raw_token(request)
-    if auth_mode != "enforced" and not env_secret:
+    caller_secret = os.getenv("ASTER_CALLER_SECRET", "").strip()
+    token, via_cookie = _extract_raw_token(request)
+    if auth_mode != "enforced" and not caller_secret:
         if not token:
             return None
-        ephemeral = getattr(app.state, "_ephemeral_secret", None)
-        if not ephemeral:
-            return None
-        principal = verify_caller_token(token, ephemeral)
+        if via_cookie:
+            _assert_cookie_csrf(request)
+        shared_or_ephemeral = _signing_secret(allow_ephemeral=False) or getattr(
+            app.state, "_ephemeral_secret", None
+        )
+        if not shared_or_ephemeral:
+            raise HTTPException(401, "Session verification key unavailable for supplied token")
+        principal = verify_caller_token(token, shared_or_ephemeral)
         if principal is None:
             raise HTTPException(401, "Valid caller authorization token required")
     else:
-        if not env_secret:
+        if not caller_secret:
             raise HTTPException(503, "Caller token verification key is not configured")
-        principal = verify_caller_token(token, env_secret)
+        principal = verify_caller_token(token, caller_secret)
         if principal is None:
             raise HTTPException(401, "Valid caller authorization token required")
+        if via_cookie:
+            _assert_cookie_csrf(request)
     clinic = getattr(app.state, "clinic", None)
     if clinic is not None and principal.jti and clinic.is_token_revoked(principal.jti):
         raise HTTPException(401, "Session token has been revoked")
@@ -119,14 +148,22 @@ def _enforce_rate_limit(
     default_limit: int,
     principal: CallerPrincipal | None = None,
 ) -> None:
-    limiter: SlidingWindowRateLimiter | None = getattr(app.state, "rate_limiter", None)
-    if limiter is None:
-        return
     raw_limit = os.getenv(env_var, "").strip()
     limit = int(raw_limit) if raw_limit.isdigit() else default_limit
-    allowed, retry_after = limiter.check(
-        bucket, _client_actor_key(request, principal), limit=limit, window_seconds=60
+    actor = _client_actor_key(request, principal)
+    clinic = getattr(app.state, "clinic", None)
+    outcome = (
+        clinic.check_rate_limit(bucket, actor, limit=limit, window_seconds=60)
+        if clinic is not None and hasattr(clinic, "check_rate_limit")
+        else None
     )
+    if outcome is None:
+        limiter: SlidingWindowRateLimiter | None = getattr(app.state, "rate_limiter", None)
+        if limiter is None:
+            return
+        allowed, retry_after = limiter.check(bucket, actor, limit=limit, window_seconds=60)
+    else:
+        allowed, retry_after = outcome
     if not allowed:
         raise HTTPException(
             status_code=429,
@@ -399,6 +436,17 @@ async def auth_login(body: LoginRequest, request: Request):
     _enforce_rate_limit(
         request, "auth.login", env_var="ASTER_RATE_LIMIT_AUTH", default_limit=30
     )
+    if not is_demo_login_enabled():
+        await asyncio.to_thread(
+            app.state.clinic.record_audit,
+            principal=None,
+            action="auth.login",
+            resource_ref=body.account_id or body.role,
+            outcome="denied:demo_disabled",
+            detail={"reason": "demo_login_disabled", "clinic_id": body.clinic_id or "clinic-default"},
+            clinic_id=body.clinic_id or "clinic-default",
+        )
+        raise HTTPException(403, "Demo authentication is disabled in production mode")
     auth_mode = os.getenv("ASTER_AUTH_MODE", "phone_confirmation_only").strip().lower()
     secret = _signing_secret(allow_ephemeral=(auth_mode != "enforced"))
     if not secret:
@@ -434,10 +482,13 @@ async def auth_login(body: LoginRequest, request: Request):
         detail={"role": session_data["role"], "clinic_id": session_data["clinic_id"]},
         clinic_id=session_data["clinic_id"],
     )
+    csrf_token = secrets.token_urlsafe(24)
+    secure_flag = _is_https_request(request)
     response = JSONResponse(
         {
             "authenticated": True,
             "token": session_data["token"],
+            "csrf_token": csrf_token,
             "principal": {
                 "subject": session_data["subject"],
                 "display_name": session_data["display_name"],
@@ -457,13 +508,24 @@ async def auth_login(body: LoginRequest, request: Request):
         max_age=body.ttl_seconds,
         httponly=True,
         samesite="lax",
+        secure=secure_flag,
+    )
+    response.set_cookie(
+        key=CSRF_COOKIE_NAME,
+        value=csrf_token,
+        max_age=body.ttl_seconds,
+        httponly=False,
+        samesite="lax",
+        secure=secure_flag,
     )
     return response
 
 
 @app.post("/api/auth/logout")
 async def auth_logout(request: Request):
-    token = _extract_raw_token(request)
+    token, via_cookie = _extract_raw_token(request)
+    if via_cookie:
+        _assert_cookie_csrf(request)
     secret = _signing_secret(allow_ephemeral=True)
     principal = verify_caller_token(token, secret) if token and secret else None
     if principal is not None and principal.jti:
@@ -485,6 +547,7 @@ async def auth_logout(request: Request):
         )
     response = JSONResponse({"ok": True, "authenticated": False})
     response.delete_cookie(SESSION_COOKIE_NAME)
+    response.delete_cookie(CSRF_COOKIE_NAME)
     return response
 
 

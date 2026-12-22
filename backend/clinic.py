@@ -519,6 +519,19 @@ class Clinic:
         fn = getattr(self.backend, "lookup_visit_by_reference", None)
         return fn(reference, clinic_id=clinic_id) if callable(fn) else None
 
+    def check_rate_limit(
+        self,
+        bucket: str,
+        actor_key: str,
+        *,
+        limit: int,
+        window_seconds: int = 60,
+    ) -> tuple[bool, int] | None:
+        fn = getattr(self.backend, "check_rate_limit", None)
+        if callable(fn):
+            return fn(bucket, actor_key, limit=limit, window_seconds=window_seconds)
+        return None
+
 
 __all__ = [
     "DOCTORS",

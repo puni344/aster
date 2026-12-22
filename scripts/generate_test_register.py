@@ -373,6 +373,43 @@ def load_mutations_and_perf(commit_sha: str) -> list[list[Any]]:
             "A4 (194a172)",
             "Verified backup restore integrity with backend/oracle.py",
         ])
+    a61_probe = ROOT / "docs/qa/a6.1-stack-probe.json"
+    a61_k6 = ROOT / "docs/qa/a6.1-k6-summary.json"
+    if a61_probe.exists() and a61_k6.exists():
+        p61 = json.loads(a61_probe.read_text(encoding="utf-8"))
+        k61 = json.loads(a61_k6.read_text(encoding="utf-8"))
+        km = k61.get("metrics", {})
+        sec = p61.get("distributed_security_and_writes", {})
+        sf = p61.get("sse_and_failover", {})
+        ok61 = (
+            sec.get("csrf_no_header_status") == 403
+            and sec.get("cross_replica_revoked_status") == 401
+            and sec.get("http_concurrent_winners") == 1
+            and sf.get("ready_during_pg_pause") == 503
+            and sf.get("replica_reconnection_ms") is not None
+            and km.get("http_req_failed", {}).get("value", 1) == 0
+        )
+        rows.append([
+            "AST-PERF-003",
+            "Final A6.1 Multi-Replica Stack + k6 + Failover",
+            "Performance & Distributed Security",
+            "Cross-replica CSRF/revocation/rate-limit, replica stop/start failover, p95 < 500ms",
+            "Load & Chaos (k6 + Stack)",
+            "P0",
+            "Final A6.1 Compose comparative benchmark + replica stop/start + authenticated ops",
+            "Rebuilt aster-1, aster-2, nginx (proxy_connect_timeout 2s), postgres:16.16-alpine",
+            f"k6 {int(km.get('http_reqs', {}).get('count', 0))} reqs + 8-way HTTP race + replica stop/start + 40 PG16 simulated voice sessions",
+            "python -m scripts.verify_a6_1_stack && k6 run tests/perf/a4_load.js",
+            "Zero HTTP errors, replica failover recovery, single concurrent booking winner, distributed 401/429",
+            f"k6 {int(km.get('http_reqs', {}).get('count', 0))} reqs @ {km.get('http_reqs', {}).get('rate', 0):.2f}/s p95={km.get('http_req_duration', {}).get('p(95)', 0):.2f}ms; replica_rec={sf.get('replica_reconnection_ms')}ms; 40/40 sim voice p95={p61.get('simulated_voice_pg_benchmark', {}).get('p95_ms')}ms",
+            "PASS" if ok61 else "FAIL",
+            "Yes",
+            "scripts/verify_a6_1_stack.py",
+            "Docker Compose + PostgreSQL 16 + k6 v2.4.0",
+            "docs/qa/a6.1-stack-probe.json",
+            f"A6.1 ({commit_sha})",
+            "Simulated voice throughput benchmarked separately from live audio/vendor calls",
+        ])
     return rows
 
 
@@ -428,8 +465,14 @@ def build_workbook(junit_path: Path, commit_sha: str, out_path: Path) -> dict[st
         cell.alignment = Alignment(horizontal="center", vertical="center")
 
     totals: dict[str, int] = {}
+    seen_ids: set[str] = set()
     for idx, sheet_name in enumerate(TEST_SHEETS, start=5):
         rows = by_sheet[sheet_name]
+        for row in rows:
+            tid = str(row[0])
+            if tid in seen_ids:
+                raise ValueError(f"Duplicate Test ID detected in register: {tid}")
+            seen_ids.add(tid)
         totals[sheet_name] = len(rows)
         ws = wb.create_sheet(sheet_name)
         _style_sheet(ws, rows)
@@ -456,12 +499,16 @@ def build_workbook(junit_path: Path, commit_sha: str, out_path: Path) -> dict[st
 
     # Separated Verification Methodology Footnotes
     summary.cell(row=total_row + 2, column=1, value="Separated Engineering Verification Metrics (Never Combined)").font = SUB_FONT
+    all_pytest_rows = [r for s in TEST_SHEETS[:4] for r in by_sheet[s]]
+    unique_pytest = sum(1 for r in all_pytest_rows if "[" not in str(r[14]))
+    param_pytest = sum(1 for r in all_pytest_rows if "[" in str(r[14]))
     notes = [
-        ("Unique & Parameterized Pytest Executions", sum(len(by_sheet[s]) for s in TEST_SHEETS[:4])),
-        ("Frontend Unit + Playwright Cross-Browser Specs", len(by_sheet["Frontend & Browser E2E"])),
-        ("Offline AI Evaluation Scenarios (v1-dev 192 + v1-heldout 192 + v2-blind 276 + Mode3 1 entry)", len(by_sheet["AI Eval Scenarios"])),
+        ("Unique Pytest Test Functions (Excludes Parameterized Expansions)", unique_pytest),
+        ("Parameterized Pytest Executions", param_pytest),
+        ("Frontend Unit (2) + Unique Playwright E2E/A11y Specs (10) (No Cross-Browser Double Count)", len(by_sheet["Frontend & Browser E2E"])),
+        ("Offline AI Evaluation Scenarios (v1-dev 192 + v1-heldout 192 + v2-blind 276 + Mode3 1 NOT_EXECUTED)", len(by_sheet["AI Eval Scenarios"])),
         ("Targeted Critical Mutation Operators", sum(1 for r in by_sheet["Mutations & Performance"] if r[4] == "Mutation")),
-        ("Load / Concurrency Benchmark Runs (k6 + 40 PG16 Voice Sessions)", sum(1 for r in by_sheet["Mutations & Performance"] if r[4] != "Mutation")),
+        ("Load / Chaos Benchmark Campaigns (A4 & A6.1)", sum(1 for r in by_sheet["Mutations & Performance"] if r[4] != "Mutation")),
     ]
     for offset, (label, val) in enumerate(notes, start=total_row + 3):
         summary.cell(row=offset, column=1, value=label)

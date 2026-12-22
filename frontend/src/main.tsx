@@ -26,6 +26,7 @@ import {
 const Call = lazy(() => import("./Call").then((m) => ({ default: m.Call })));
 import {
   clinicDay,
+  csrfHeaders,
   dateLabel,
   shift,
   time,
@@ -339,7 +340,10 @@ function App() {
   }
 
   async function handleLogout() {
-    await fetch("/api/auth/logout", { method: "POST" }).catch(() => {});
+    await fetch("/api/auth/logout", {
+      method: "POST",
+      headers: csrfHeaders(),
+    }).catch(() => {});
     setPrincipal(null);
     await loadSessionContext();
     await refresh();
@@ -353,7 +357,7 @@ function App() {
     try {
       const res = await fetch("/api/appointments", {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers: { "Content-Type": "application/json", ...csrfHeaders() },
         body: JSON.stringify({
           slot_id: bookTarget.slotId,
           phone: bookPhone.trim(),
@@ -385,7 +389,7 @@ function App() {
         `/api/appointments/${encodeURIComponent(rescheduleVisit.reference)}/reschedule`,
         {
           method: "POST",
-          headers: { "Content-Type": "application/json" },
+          headers: { "Content-Type": "application/json", ...csrfHeaders() },
           body: JSON.stringify({
             slot_id: rescheduleSlot,
             clinic_id: rescheduleVisit.clinic_id || clinicId,
@@ -421,7 +425,7 @@ function App() {
         `/api/appointments/${encodeURIComponent(cancelVisit.reference)}/cancel`,
         {
           method: "POST",
-          headers: { "Content-Type": "application/json" },
+          headers: { "Content-Type": "application/json", ...csrfHeaders() },
           body: JSON.stringify(bodyPayload),
         },
       );
@@ -445,7 +449,7 @@ function App() {
     try {
       const res = await fetch("/api/auth/revoke", {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers: { "Content-Type": "application/json", ...csrfHeaders() },
         body: JSON.stringify({ jti: revokeJti.trim() }),
       });
       const data = await res.json().catch(() => ({}));

@@ -307,8 +307,10 @@ def test_a5_demo_login_cookie_logout_and_rate_limiting(tmp_path, monkeypatch):
         assert limited.status_code == 429
         assert "Retry-After" in limited.headers
 
-        # Logout revokes jti AND clears session cookie; Bearer header also revokes explicit token
-        out = client.post("/api/auth/logout")
+        # Logout revokes jti AND clears session cookie; cookie auth enforces X-CSRF-Token
+        assert client.post("/api/auth/logout").status_code == 403
+        csrf_tok = client.cookies.get("aster_csrf") or good.json()["csrf_token"]
+        out = client.post("/api/auth/logout", headers={"X-CSRF-Token": csrf_tok})
         assert out.status_code == 200
         assert client.get("/api/auth/me").status_code == 401
         bearer = good.json()["token"]
@@ -329,8 +331,8 @@ def test_a5_postgres16_multi_clinic_isolation_revocation_and_race_safety(tmp_pat
         backend = PostgresClinicBackend(dsn, DOCTORS, min_size=1, max_size=6)
         clinic = Clinic(backend=backend, auth_mode="enforced")
         try:
-            # Verify schema version 5 + clinics + revocation + audit logs persisted in PG16
-            assert clinic.health_check()["schema_version"] == 5
+            # Verify schema version 6 + clinics + revocation + audit logs persisted in PG16
+            assert clinic.health_check()["schema_version"] == 6
             tok_main = sign_caller_token("p:main", ["+919876543210"], secret, clinic_id="clinic-default")
             tok_north = sign_caller_token("p:north", ["+919876543210"], secret, clinic_id="clinic-north")
             p_main = verify_caller_token(tok_main, secret)
@@ -370,3 +372,76 @@ def test_a5_postgres16_multi_clinic_isolation_revocation_and_race_safety(tmp_pat
             clinic.close()
 
         assert verify_postgres_persisted_state(dsn)["ok"] is True
+
+
+def test_a6_1_csrf_secure_cookies_prod_demo_default_and_shared_rate_limit(tmp_path, monkeypatch):
+    db_path = tmp_path / "a6_1_sec.sqlite"
+    secret = "a6-1-csrf-secret"
+    monkeypatch.setenv("ASTER_BACKEND", "sqlite")
+    monkeypatch.setenv("ASTER_DB", str(db_path))
+    monkeypatch.setenv("ASTER_AUTH_MODE", "enforced")
+    monkeypatch.setenv("ASTER_CALLER_SECRET", secret)
+    monkeypatch.setenv("ASTER_RATE_LIMIT_AUTH", "20")
+    monkeypatch.setenv("ASTER_RATE_LIMIT_MUTATE", "20")
+
+    with TestClient(main.app, base_url="https://testserver") as client:
+        # 1. Production mode disables demo login by default -> 403
+        monkeypatch.setenv("ASTER_ENV", "production")
+        monkeypatch.delenv("ASTER_ENABLE_DEMO_LOGIN", raising=False)
+        prod_denied = client.post("/api/auth/login", json={"account_id": "receptionist-demo"})
+        assert prod_denied.status_code == 403
+
+        # Opt-in outside production succeeds with HTTPS/Secure cookie flag + CSRF cookie
+        monkeypatch.setenv("ASTER_ENV", "development")
+        login_res = client.post(
+            "/api/auth/login",
+            json={"account_id": "receptionist-demo"},
+        )
+        assert login_res.status_code == 200
+        set_cookies = login_res.headers.get_list("set-cookie")
+        assert any("aster_session=" in h and "HttpOnly" in h and "Secure" in h for h in set_cookies)
+        assert any("aster_csrf=" in h and "Secure" in h for h in set_cookies)
+        csrf_tok = login_res.json()["csrf_token"]
+
+        # 2. Cookie-authenticated unsafe requests WITHOUT X-CSRF-Token fail closed with 403
+        slots = client.get("/api/doctors").json()["doctors"][0]["slots"]
+        open_slot = [s for s in slots if s["status"] == "Open"]
+        if not open_slot:
+            from datetime import timedelta
+
+            from backend.clinic import clinic_now
+
+            tmr = str(clinic_now().date() + timedelta(days=1))
+            slots = client.get(f"/api/doctors?day={tmr}").json()["doctors"][0]["slots"]
+            open_slot = [s for s in slots if s["status"] == "Open"]
+        no_csrf = client.post(
+            "/api/appointments",
+            json={"slot_id": open_slot[0]["id"], "phone": "+919800000010", "request_id": "csrf-miss-1"},
+        )
+        assert no_csrf.status_code == 403
+        assert client.post("/api/auth/logout").status_code == 403
+
+        # With valid X-CSRF-Token header, cookie-authenticated mutation & logout succeed
+        with_csrf = client.post(
+            "/api/appointments",
+            headers={"X-CSRF-Token": csrf_tok},
+            json={"slot_id": open_slot[0]["id"], "phone": "+919800000010", "request_id": "csrf-hit-1"},
+        )
+        assert with_csrf.status_code == 200
+        assert client.post("/api/auth/logout", headers={"X-CSRF-Token": csrf_tok}).status_code == 200
+
+    # 3. Distributed rate limiting across independent PostgreSQL backends (when PG configured)
+    if PG_URL:
+        with isolated_pg_database(PG_URL) as dsn:
+            b1 = PostgresClinicBackend(dsn, DOCTORS, min_size=1, max_size=2)
+            b2 = PostgresClinicBackend(dsn, DOCTORS, min_size=1, max_size=2)
+            c1 = Clinic(backend=b1, auth_mode="enforced")
+            c2 = Clinic(backend=b2, auth_mode="enforced")
+            try:
+                assert c1.check_rate_limit("auth.login", "ip:10.0.0.9", limit=2, window_seconds=60)[0] is True
+                assert c2.check_rate_limit("auth.login", "ip:10.0.0.9", limit=2, window_seconds=60)[0] is True
+                allowed, retry = c1.check_rate_limit("auth.login", "ip:10.0.0.9", limit=2, window_seconds=60)
+                assert allowed is False and retry >= 1
+            finally:
+                c1.close()
+                c2.close()

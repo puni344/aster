@@ -9,10 +9,10 @@ Aster is a synthetic clinic appointment scheduling and real-time WebRTC voice re
 - **Transactional Scheduling & Dual Persistence:** Supports standalone SQLite (`ASTER_BACKEND=sqlite`) and PostgreSQL 16 (`ASTER_BACKEND=postgres`) with partial unique slot indexing (`held_slot`), atomic reschedule (`FOR UPDATE` row locking + idempotent request receipts), advisory-serialized commit-ordered SSE revisions (`events_assign_watermark()`), and an independent raw-table correctness oracle (`backend/oracle.py`).
 - **Real-Time Voice & Turn Safety:** Pipecat WebRTC pipeline (`ElevenLabs` STT/TTS + `Google Gemini` function calling) with explicit `CallState` lifecycle generations, barge-in `InterruptionFrame` direction filtering, originating inference turn binding, ambiguous timeout reconciliation (`reconcile_request`), and bounded resource registries (`backend/lifecycle.py`, `backend/session.py`, `backend/voice.py`).
 - **5-Role RBAC, Multi-Clinic Isolation & Security (`backend/rbac.py`, `backend/security.py`):**
-  - Enforced HMAC-SHA256 tokens (`Bearer`, `x-caller-token`, or `HttpOnly` `aster_session` cookie) with `clinic_id` isolation (`clinic-default`, `clinic-north`).
+  - Enforced HMAC-SHA256 tokens (`Bearer`, `x-caller-token`, or `HttpOnly; SameSite=Lax` cookie `aster_session` with conditional `Secure` flag & double-submit `X-CSRF-Token` CSRF protection) with `clinic_id` isolation (`clinic-default`, `clinic-north`).
   - Role matrix covering `patient`, `receptionist` (legacy `desk`), `doctor` (read-only assigned view), `clinic_admin`, and `platform_admin`.
-  - Server-side `jti` token revocation (`revoked_tokens`), redacted `audit_logs`, and sliding-window HTTP rate limiting (`429 Retry-After`).
-- **Containerization & Observability (`Dockerfile`, `deploy/nginx.conf`, `docker-compose.yml`):** Non-root UID `10001` multi-stage build, `nginx` sticky WebRTC routing + unbuffered SSE streaming, `/api/health`, fail-closed `/api/ready` (`1.5s` bound), `/api/metrics/prometheus`, `/api/rtc-config`, and structured JSON logs with PII/secret scrubbing.
+  - Server-side PostgreSQL-shared `jti` token revocation (`revoked_tokens`), atomic PostgreSQL-shared rate limiting (`rate_limits`, `429 Retry-After`), redacted `audit_logs`, and demo onboarding disabled by default when `ASTER_ENV=production`.
+- **Containerization & Observability (`Dockerfile`, `deploy/nginx.conf`, `docker-compose.yml`):** Non-root UID `10001` multi-stage build, `nginx` sticky WebRTC routing + `2s` `proxy_connect_timeout` failover + unbuffered SSE streaming, `/api/health`, fail-closed `/api/ready` (`1.5s` bound), `/api/metrics/prometheus`, `/api/rtc-config`, and structured JSON logs with PII/secret scrubbing.
 
 ## Quick Start
 
@@ -55,11 +55,14 @@ npm --prefix frontend test
 $env:ASTER_BROWSER="chromium"; npm --prefix frontend test
 ```
 
-- **AI Evaluation Governance:** Deterministic offline suites cover `v1` (`192` dev + `192` heldout) and frozen `v2_blind` (`276` scenarios across `12` separated metric groups). Offline clause checks are explicitly labeled separate from `Mode 3` live Gemini evaluation (`NOT_RUN` unless opted in with explicit quota approval).
+- **AI Evaluation Governance:** Deterministic offline suites cover `v1` (`192` dev + `192` heldout) and frozen `v2_blind` (`269/276` passing; `8/8` critical safety/reconciliation metrics `23/23`; all 7 non-critical gaps documented transparently). Offline clause checks are explicitly labeled separate from `Mode 3` live Gemini evaluation (`NOT_RUN` unless opted in with explicit quota approval).
+- **Verified Benchmarks & Failover (A6.1 Live Compose Stack):** `5,487` k6 HTTP requests (`152.23 req/s`, `0.00%` fail, `p95=313.76 ms`), `40/40` simulated PG16 voice sessions (`34.58 sessions/s`, `p95=393.06 ms`, `p99=463.87 ms` — excludes vendor audio/LLM latency), PG16 outage -> `/api/ready` `503` (`1509.06 ms`) -> `200` (`32.51 ms`), and replica stop/start failover with Nginx `2s` connect timeout.
+- **Live Provider Requirements & Known Limitations:** Real voice calls require `ELEVENLABS_API_KEY` (Scribe Realtime STT + Flash TTS), `GEMINI_API_KEY` (Gemini Flash function calling), a microphone, and TURN/STUN config outside localhost (`webrtc-ice-deployment.md`). Active WebRTC peers live in single-replica memory and require Nginx sticky routing. Container OS base CVE scanning (`trivy`/`docker scout`) requires Docker Hub login or CI Trivy runner.
 - **Complete Verification Register:** See [Aster_Complete_Test_Case_Register.xlsx](Aster_Complete_Test_Case_Register.xlsx) (generated directly from executed test artifacts by `scripts/generate_test_register.py`).
 
 ## Documentation Index
 
+- [A6.1 Final Independent Release Audit & Comparative Benchmarks](docs/qa/a6.1-release-audit.md)
 - [System Architecture, DB ER, Sequence Diagrams, API Reference & Runbook](docs/architecture/production-system-guide.md)
 - [RBAC, Threat Model & Security Controls](docs/security/rbac-and-security.md)
 - [WebRTC ICE / STUN / TURN Deployment Guide](docs/architecture/webrtc-ice-deployment.md)

@@ -164,6 +164,16 @@ class SlidingWindowRateLimiter:
             self._buckets.clear()
 
 
+def is_demo_login_enabled() -> bool:
+    """Disable synthetic demo login by default when ASTER_ENV=production."""
+    if os.getenv("ASTER_DISABLE_DEMO_LOGIN", "").strip().lower() in {"1", "true", "yes"}:
+        return False
+    env_name = os.getenv("ASTER_ENV", "development").strip().lower()
+    if env_name in {"prod", "production"}:
+        return os.getenv("ASTER_ENABLE_DEMO_LOGIN", "").strip().lower() in {"1", "true", "yes"}
+    return True
+
+
 def authenticate_synthetic_account(
     *,
     account_id: str | None = None,
@@ -175,7 +185,7 @@ def authenticate_synthetic_account(
     ttl_seconds: int = 900,
 ) -> dict[str, Any] | None:
     """Issue a signed synthetic caller token for demo or test onboarding."""
-    if os.getenv("ASTER_DISABLE_DEMO_LOGIN", "").strip().lower() in {"1", "true", "yes"}:
+    if not is_demo_login_enabled():
         return None
     profile: dict[str, Any] | None = None
     if account_id and account_id in SYNTHETIC_ACCOUNTS:

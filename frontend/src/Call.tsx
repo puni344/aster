@@ -2,7 +2,7 @@ import { useEffect, useRef, useState } from "react";
 import { Headset, Mic, MicOff, PhoneOff, X, TicketCheck } from "lucide-react";
 import { PipecatClient } from "@pipecat-ai/client-js";
 import { SmallWebRTCTransport } from "@pipecat-ai/small-webrtc-transport";
-import { acceptReceipt, dateLabel, time, type CallEvent, type Visit } from "./data";
+import { acceptReceipt, csrfHeaders, dateLabel, time, type CallEvent, type Visit } from "./data";
 
 interface Line {
   id: number;
@@ -290,9 +290,11 @@ export function Call({
             ),
           35000,
         );
+        const csrf = csrfHeaders();
         await connecting.connect({
           webrtcRequestParams: {
             endpoint: new URL("/api/offer", window.location.origin).href,
+            ...(csrf["X-CSRF-Token"] ? { headers: new Headers(csrf) } : {}),
           },
         });
       } catch (e) {

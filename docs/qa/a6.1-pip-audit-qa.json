@@ -1,0 +1,1 @@
+{"dependencies": [{"name": "hypothesis", "version": "6.170.17", "vulns": []}, {"name": "coverage", "version": "7.17.5", "vulns": []}, {"name": "ruff", "version": "0.17.6", "vulns": []}], "fixes": []}

@@ -887,3 +887,43 @@ class PostgresClinicBackend:
                     ),
                 )
             return result
+
+    def check_rate_limit(
+        self,
+        bucket: str,
+        actor_key: str,
+        *,
+        limit: int,
+        window_seconds: int = 60,
+    ) -> tuple[bool, int]:
+        if limit <= 0:
+            return True, 0
+        bucket_key = f"{bucket}:{actor_key}"
+        secs = float(window_seconds)
+        with self._connection() as conn, conn.transaction(), conn.cursor() as cur:
+            cur.execute(
+                """
+                INSERT INTO rate_limits(bucket_key, window_start, hits)
+                VALUES (%s, NOW(), 1)
+                ON CONFLICT (bucket_key) DO UPDATE SET
+                    hits = CASE
+                        WHEN rate_limits.window_start <= NOW() - make_interval(secs => %s) THEN 1
+                        ELSE rate_limits.hits + 1
+                    END,
+                    window_start = CASE
+                        WHEN rate_limits.window_start <= NOW() - make_interval(secs => %s) THEN NOW()
+                        ELSE rate_limits.window_start
+                    END
+                RETURNING hits, GREATEST(
+                    1,
+                    CEIL(EXTRACT(EPOCH FROM (window_start + make_interval(secs => %s) - NOW())))
+                )::INTEGER AS retry_after
+                """,
+                (bucket_key, secs, secs, secs),
+            )
+            row = cur.fetchone()
+            hits = int(row["hits"])
+            retry_after = int(row["retry_after"])
+            if hits > limit:
+                return False, retry_after
+            return True, 0

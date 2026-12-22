@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import sqlite3
+import time as _epoch_time
 from contextlib import closing, contextmanager
 from datetime import datetime, time, timedelta
 from typing import Any
@@ -109,6 +110,7 @@ class SqliteClinicBackend:
                 CREATE TABLE IF NOT EXISTS requests(id TEXT PRIMARY KEY, result TEXT NOT NULL);
                 CREATE TABLE IF NOT EXISTS revoked_tokens(jti TEXT PRIMARY KEY, subject TEXT NOT NULL, clinic_id TEXT NOT NULL DEFAULT 'clinic-default', revoked_at TEXT NOT NULL, expires_at INTEGER NOT NULL);
                 CREATE TABLE IF NOT EXISTS audit_logs(id INTEGER PRIMARY KEY AUTOINCREMENT, created TEXT NOT NULL, clinic_id TEXT NOT NULL DEFAULT 'clinic-default', actor_subject TEXT NOT NULL, actor_role TEXT NOT NULL, action TEXT NOT NULL, resource_ref TEXT, outcome TEXT NOT NULL, detail TEXT NOT NULL DEFAULT '{}');
+                CREATE TABLE IF NOT EXISTS rate_limits(bucket_key TEXT PRIMARY KEY, window_start REAL NOT NULL, hits INTEGER NOT NULL);
                 """
             )
             cols = {r["name"] for r in db.execute("PRAGMA table_info(appointments)").fetchall()}
@@ -620,3 +622,36 @@ class SqliteClinicBackend:
                 ),
             )
         return result
+
+    def check_rate_limit(
+        self,
+        bucket: str,
+        actor_key: str,
+        *,
+        limit: int,
+        window_seconds: int = 60,
+    ) -> tuple[bool, int]:
+        if limit <= 0:
+            return True, 0
+        now = _epoch_time.time()
+        bucket_key = f"{bucket}:{actor_key}"
+        with self._tx(True) as db:
+            row = db.execute(
+                "SELECT window_start, hits FROM rate_limits WHERE bucket_key=?",
+                (bucket_key,),
+            ).fetchone()
+            if row is None or (now - float(row["window_start"])) >= float(window_seconds):
+                db.execute(
+                    "INSERT OR REPLACE INTO rate_limits(bucket_key, window_start, hits) VALUES(?,?,1)",
+                    (bucket_key, now),
+                )
+                return True, 0
+            new_hits = int(row["hits"]) + 1
+            if new_hits > limit:
+                retry_after = max(1, int(window_seconds - (now - float(row["window_start"]))) + 1)
+                return False, retry_after
+            db.execute(
+                "UPDATE rate_limits SET hits=? WHERE bucket_key=?",
+                (new_hits, bucket_key),
+            )
+            return True, 0

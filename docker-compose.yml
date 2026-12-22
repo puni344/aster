@@ -36,6 +36,7 @@ services:
       ASTER_PG_AUTO_MIGRATE: 1
       ASTER_AUTH_MODE: ${ASTER_AUTH_MODE:-phone_confirmation_only}
       ASTER_CALLER_SECRET: ${ASTER_CALLER_SECRET:-}
+      ASTER_SESSION_SECRET: ${ASTER_SESSION_SECRET:-aster-compose-dev-session-signing-key}
       ELEVENLABS_API_KEY: ${ELEVENLABS_API_KEY:-offline}
       GEMINI_API_KEY: ${GEMINI_API_KEY:-offline}
     healthcheck:
@@ -65,6 +66,7 @@ services:
       ASTER_PG_AUTO_MIGRATE: 1
       ASTER_AUTH_MODE: ${ASTER_AUTH_MODE:-phone_confirmation_only}
       ASTER_CALLER_SECRET: ${ASTER_CALLER_SECRET:-}
+      ASTER_SESSION_SECRET: ${ASTER_SESSION_SECRET:-aster-compose-dev-session-signing-key}
       ELEVENLABS_API_KEY: ${ELEVENLABS_API_KEY:-offline}
       GEMINI_API_KEY: ${GEMINI_API_KEY:-offline}
     healthcheck:

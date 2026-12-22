@@ -96,7 +96,7 @@ def test_pg_migration_timeout_isolation_and_failed_migration_recovery(tmp_path):
             broken.init()
         with psycopg.connect(dsn, autocommit=True) as conn:
             ver = conn.execute("SELECT MAX(version) FROM schema_migrations").fetchone()[0]
-            assert ver == 5
+            assert ver == 6
             exists = conn.execute("SELECT to_regclass('public.should_rollback')").fetchone()[0]
             assert exists is None
             assert conn.execute("SELECT pg_try_advisory_lock(%s)", (MIGRATION_LOCK_KEY,)).fetchone()[0] is True

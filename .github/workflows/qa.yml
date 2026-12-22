@@ -25,8 +25,12 @@ jobs:
           .venv/bin/python -m pip install --no-cache-dir -r /tmp/requirements-linux.lock -r tests/requirements-qa.txt
       - run: .venv/bin/python -m ruff check backend tests
       - run: .venv/bin/python -m tests.scan_credentials
-      - name: Dependency vulnerability check (non-blocking report or strict check)
-        run: .venv/bin/python -m pip_audit -r /tmp/requirements-linux.lock
+      - name: Dependency vulnerability audit (runtime & QA dev packages)
+        run: |
+          # Ignore transitive pillow==13.0.0 CVE-2026-137940 (ImageMath mode-I TIFF FPE; no upstream fix published; Aster processes zero images/TIFFs)
+          .venv/bin/python -m pip_audit -r /tmp/requirements-linux.lock --no-deps --disable-pip --ignore-vuln CVE-2026-137940
+          .venv/bin/python -m pip_audit -r tests/requirements-qa.txt --no-deps --disable-pip
+          npm --prefix frontend audit --audit-level=moderate
 
   backend-sqlite-and-evals:
     name: Backend SQLite, Coverage & Deterministic AI Evals

@@ -262,7 +262,7 @@ def test_pg_concurrent_migrations_restart_and_ready_endpoint(monkeypatch):
 
         with ThreadPoolExecutor(max_workers=3) as pool:
             checks = list(pool.map(boot_instance, range(3)))
-        assert all(ch["ok"] is True and ch["schema_version"] == 5 for ch in checks)
+        assert all(ch["ok"] is True and ch["schema_version"] == 6 for ch in checks)
 
         # HTTP lifespan + /api/ready + /api/dashboard + restart persistence
         monkeypatch.setenv("ASTER_BACKEND", "postgres")
