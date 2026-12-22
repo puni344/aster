@@ -141,15 +141,23 @@ class TelemetryEvent:
 _REDACTED_KEYS = frozenset({"phone", "text", "transcript", "audio", "sdp", "token", "secret", "api_key"})
 
 
+def _sanitize_value(value: Any) -> Any:
+    if isinstance(value, dict):
+        return _sanitize_detail(value)
+    if isinstance(value, (list, tuple)):
+        return [_sanitize_value(v) for v in value]
+    return value
+
+
 def _sanitize_detail(detail: dict[str, Any] | None) -> dict[str, Any]:
     if not detail:
         return {}
     clean: dict[str, Any] = {}
     for k, v in detail.items():
-        if k.lower() in _REDACTED_KEYS:
+        if str(k).lower() in _REDACTED_KEYS:
             clean[k] = "[REDACTED]"
         else:
-            clean[k] = v
+            clean[k] = _sanitize_value(v)
     return clean
 
 
