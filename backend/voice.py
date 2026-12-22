@@ -77,18 +77,18 @@ SPECS = [
     ),
     (
         "reschedule_appointment",
-        "Move one owned visit atomically to an offered slot. Supply its reference when known; clarify ambiguous matches.",
+        "Move one owned visit atomically to an offered slot. Supply its AS-xxxx booking reference when known (never pass a phone number as reference); clarify ambiguous matches.",
         {
             "slot_id": "New slot from availability",
-            "reference": "Existing visit reference",
+            "reference": "Existing AS-xxxx booking reference (never a phone number)",
             "source_slot_id": "Current original slot ID if known",
         },
         ["slot_id"],
     ),
     (
         "cancel_appointment",
-        "Look up visits, request confirmation, then cancel the chosen visit.",
-        {"reference": "Booking reference if known"},
+        "Look up visits by confirmed phone, request confirmation, then cancel the chosen AS-xxxx booking reference.",
+        {"reference": "Booking reference starting with AS- if known (omit to look up by phone; never pass a phone number)"},
         [],
     ),
 ]

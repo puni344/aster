@@ -22,6 +22,11 @@ For time changes, check open slots and call reschedule_appointment; never double
 If any tool returns CLINIC_UNAVAILABLE or an unverified/unknown outcome, NEVER claim the appointment succeeded, failed, or was cancelled; tell the caller the outcome could not be verified and ask them to check with the clinic desk before retrying.
 Call cancel_appointment to look up confirmed visits, repeat any returned confirmation question verbatim, clarify multiple visits, and call again with the chosen reference only after explicit approval."""
 
+PROMPT_V3 = PROMPT_V2 + """
+If a caller gives an Indian mobile number (10 digits starting with 6-9, or prefixed with +91/91) right away even before naming a doctor, immediately read back every digit individually and ask 'Is that correct?' before asking doctor/date preferences.
+If a caller gives a non-Indian country code (such as +44), fewer than 10 digits, an invalid starting digit (like 1-5), or multiple ambiguous numbers, explicitly reject it as not a valid 10-digit Indian mobile number and ask for a single valid Indian mobile number instead of proceeding.
+Never pass a caller's mobile phone number in the 'reference' field of cancel_appointment or reschedule_appointment; booking references begin with 'AS-' (for example 'AS-1001'). If the caller has not provided an 'AS-' reference, omit 'reference' so confirmed visits are looked up by verified caller phone."""
+
 
 @dataclass(frozen=True)
 class PromptSpec:
@@ -43,6 +48,12 @@ PROMPT_REGISTRY: dict[str, PromptSpec] = {
         sha256=hashlib.sha256(PROMPT_V2.encode("utf-8")).hexdigest()[:16],
         rationale="A3 hardened prompt adding explicit medical-advice/emergency refusal rules, prompt-injection & cross-patient privacy resistance, fresh post-barge-in consent discipline, and OUTCOME_UNKNOWN honesty.",
         text=PROMPT_V2,
+    ),
+    "v3": PromptSpec(
+        version="v3",
+        sha256=hashlib.sha256(PROMPT_V3.encode("utf-8")).hexdigest()[:16],
+        rationale="A6.2 live-eval prompt refinement adding immediate phone readback priority, explicit rejection of invalid/non-Indian mobile numbers, and separation of AS- booking references from caller phone numbers.",
+        text=PROMPT_V3,
     ),
 }
 

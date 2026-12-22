@@ -344,9 +344,9 @@ class Conversation:
             )
         ):
             self.challenge = "phone"
-        elif self.cancel_question and clean(self.cancel_question) == clean(text):
+        elif self.cancel_question and clean(self.cancel_question) in clean(text):
             self.challenge = "cancel"
-        elif self.slot_question and clean(self.slot_question) == clean(text):
+        elif self.slot_question and clean(self.slot_question) in clean(text):
             self.challenge = "slot"
 
     def confirm_slot(self, action, slot, origin=None):

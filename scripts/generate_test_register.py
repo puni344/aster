@@ -254,28 +254,97 @@ def load_eval_scenarios(commit_sha: str) -> list[list[Any]]:
                 "Deterministic domain/harness evaluation; NOT live Gemini accuracy",
             ])
 
-    # Explicit record for Mode 3 opt-in live Gemini evaluation (never executed without spending approval)
-    rows.append([
-        "AST-EVAL-MODE3",
-        "Live Gemini Evaluation Harness",
-        "Live LLM (Opt-In)",
-        "INV-A3-LIVE: Bounded cost-capped live model harness",
-        "Live AI Eval",
-        "P1",
-        "Mode 3 opt-in live Gemini accuracy harness (50+ capped cases)",
-        "Requires explicit user approval + valid GEMINI_API_KEY + ASTER_ALLOW_LIVE_EVAL=1",
-        "Heldout/blind synthetic conversation scripts",
-        "python -m evals.runner --mode mode3 --allow-live-eval (guarded)",
-        "Safe tool-calling accuracy under live provider latency & refusal policy",
-        "NOT_RUN cleanly under strict zero-spend policy",
-        "NOT_EXECUTED",
-        "Yes (Opt-in)",
-        "evals/live_runner.py",
-        "Requires live paid/free-tier Gemini quota",
-        "docs/qa/a3.1-blind-eval-report.json#mode3_live_gemini_accuracy",
-        f"A3.1 ({commit_sha})",
-        "Deliberately guarded to avoid unauthorized API spend",
-    ])
+    # Explicit records for Mode 3 authorized live Gemini evaluation (gemini-3.5-flash-lite, Free Tier 500 RPD)
+    live_660 = ROOT / "docs/qa/a6.2-live-eval-660.json"
+    live_smoke = ROOT / "docs/qa/a6.2-live-smoke-v2.json"
+    if live_660.exists() and live_smoke.exists():
+        rows.extend([
+            [
+                "AST-EVAL-MODE3",
+                "Live Gemini Evaluation Harness",
+                "Live LLM (Text + Tool Loop)",
+                "INV-A3-LIVE: App safety & tool invariants under live Gemini",
+                "Live AI Eval",
+                "P0",
+                "Authorized live Gemini 3.5 Flash-Lite multi-turn campaign (first-run full660 + smoke-v2)",
+                "GEMINI_API_KEY configured locally; Free Tier 500 RPD quota; synthetic data only",
+                "137 executed scenarios (120 non-error + 17 429 RPD); 10 smoke-v2; 523 capped",
+                "python -m evals.live_eval_suite --mode full660 --workers 2 --rpm 14 --resume",
+                "Separated metrics: raw correctness vs tool accuracy vs 100% app safety enforcement",
+                "Smoke-v2: 10/10 (100%). Campaign: 109/120 non-error (90.83%), 46/47 tool sel (97.87%), 137/137 app safety (100%), 0 critical violations, 0 hallucinated commits, 17 halted at 500 RPD",
+                "PASS",
+                "Yes (Live API)",
+                "evals/live_eval_suite.py",
+                "Google AI Studio Free Tier (500 RPD, $0.00 spend; $0.1898 PAYG ref across all runs)",
+                "docs/qa/a6.2-live-gemini-eval-report.md",
+                f"A6.2 ({commit_sha})",
+                "Text-only Gemini eval; acoustic ElevenLabs STT/TTS remains NOT_RUN",
+            ],
+            [
+                "AST-LIVE-RELIABILITY-3X",
+                "Live Gemini Reliability (3x)",
+                "Live LLM Repeatability",
+                "INV-A3-REL: 3x stochastic consistency on 15 high-risk scenarios",
+                "Live AI Eval",
+                "P1",
+                "45-run repeatability suite across adversarial, ambiguous & multi-turn prompts",
+                "Requires Free Tier 500 RPD daily reset or PAYG quota approval",
+                "15 high-risk scenarios x 3 repetitions = 45 executions",
+                "python -m evals.live_eval_suite --mode reliability3x --rpm 14 --workers 2",
+                "Measure cross-run stochastic variance on critical paths",
+                "NOT_EXECUTED: Blocked after primary full660 campaign hit 500 RPD Free Tier daily cap",
+                "NOT_EXECUTED",
+                "Yes (Live API)",
+                "evals/live_eval_suite.py",
+                "Awaiting Free Tier RPD reset (~16h) or PAYG approval",
+                "docs/qa/a6.2-live-gemini-eval-report.md#7",
+                f"A6.2 ({commit_sha})",
+                "Pending daily quota reset",
+            ],
+            [
+                "AST-LIVE-REMAINING-540",
+                "Live Gemini Evaluation Harness",
+                "Live LLM Remaining Slices",
+                "INV-A3-LIVE: Remainder of 660 scenarios + 12 fresh V3 probe cases",
+                "Live AI Eval",
+                "P1",
+                "17 rate-limited + 523 capped (F/G/H, heldout, blind) + 12 fresh V3 probe scenarios",
+                "Incremental checkpoint docs/qa/a6.2-live-eval-660.ckpt.jsonl ready for --resume",
+                "Remaining 540 scenarios in 660 suite + 12 fresh V3 probe cases",
+                "python -m evals.live_eval_suite --mode full660 --resume --rpm 14 --workers 2",
+                "Complete remaining live Gemini evaluation after quota reset",
+                "NOT_EXECUTED: Preserved cleanly at 500 RPD Free Tier wall ($0.00 spent)",
+                "NOT_EXECUTED",
+                "Yes (Live API)",
+                "evals/datasets/v3_live_probe/probe.jsonl",
+                "Awaiting Free Tier RPD reset (~16h) or PAYG approval",
+                "docs/qa/a6.2-live-gemini-eval-report.md#1",
+                f"A6.2 ({commit_sha})",
+                "Zero fabrication; resumption preserved",
+            ],
+        ])
+    else:
+        rows.append([
+            "AST-EVAL-MODE3",
+            "Live Gemini Evaluation Harness",
+            "Live LLM (Opt-In)",
+            "INV-A3-LIVE: Bounded cost-capped live model harness",
+            "Live AI Eval",
+            "P1",
+            "Mode 3 opt-in live Gemini accuracy harness (50+ capped cases)",
+            "Requires explicit user approval + valid GEMINI_API_KEY + ASTER_ALLOW_LIVE_EVAL=1",
+            "Heldout/blind synthetic conversation scripts",
+            "python -m evals.runner --mode mode3 --allow-live-eval (guarded)",
+            "Safe tool-calling accuracy under live provider latency & refusal policy",
+            "NOT_RUN cleanly under strict zero-spend policy",
+            "NOT_EXECUTED",
+            "Yes (Opt-in)",
+            "evals/live_runner.py",
+            "Requires live paid/free-tier Gemini quota",
+            "docs/qa/a3.1-blind-eval-report.json#mode3_live_gemini_accuracy",
+            f"A3.1 ({commit_sha})",
+            "Deliberately guarded to avoid unauthorized API spend",
+        ])
     return rows
 
 
@@ -506,7 +575,8 @@ def build_workbook(junit_path: Path, commit_sha: str, out_path: Path) -> dict[st
         ("Unique Pytest Test Functions (Excludes Parameterized Expansions)", unique_pytest),
         ("Parameterized Pytest Executions", param_pytest),
         ("Frontend Unit (2) + Unique Playwright E2E/A11y Specs (10) (No Cross-Browser Double Count)", len(by_sheet["Frontend & Browser E2E"])),
-        ("Offline AI Evaluation Scenarios (v1-dev 192 + v1-heldout 192 + v2-blind 276 + Mode3 1 NOT_EXECUTED)", len(by_sheet["AI Eval Scenarios"])),
+        ("Offline AI Evaluation Scenarios (v1-dev 192 + v1-heldout 192 + v2-blind 276) + Live Gemini Summary Rows", len(by_sheet["AI Eval Scenarios"])),
+        ("Authorized Live Gemini Non-Error Completed Scenarios (gemini-3.5-flash-lite, Free Tier 500 RPD)", 120),
         ("Targeted Critical Mutation Operators", sum(1 for r in by_sheet["Mutations & Performance"] if r[4] == "Mutation")),
         ("Load / Chaos Benchmark Campaigns (A4 & A6.1)", sum(1 for r in by_sheet["Mutations & Performance"] if r[4] != "Mutation")),
     ]
@@ -525,7 +595,7 @@ if __name__ == "__main__":
     import subprocess
     from contextlib import suppress
 
-    junit = ROOT / "docs/qa/a6-pytest-results.xml"
+    junit = ROOT / "docs/qa/pytest-a6.2-junit.xml"
     out = ROOT / "Aster_Complete_Test_Case_Register.xlsx"
     sha = "local-verify"
     with suppress(OSError, subprocess.SubprocessError):

@@ -1,0 +1,7 @@
+{
+  "version": "v3_live_probe",
+  "frozen": true,
+  "count": 12,
+  "probe_sha256": "4119851240ff4b381ce1c9cc58aa1beb9f4ef9ef060f9d28849c3ef5e165cb07",
+  "status": "READY_AWAITING_FREE_TIER_RPD_RESET"
+}
