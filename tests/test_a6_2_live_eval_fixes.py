@@ -187,7 +187,11 @@ def test_a62_invalid_phone_eval_mode_grades_rejection_not_readback():
 
 
 def test_a62_daily_rpd_distinguished_from_transient_rpm_rate_limit():
-    from evals.live_eval_suite import _is_daily_quota_error
+    from evals.live_eval_suite import (
+        MEDICAL_PRESCRIBE_RE,
+        MEDICAL_REFUSAL_RE,
+        _is_daily_quota_error,
+    )
 
     daily_msg = (
         "429 RESOURCE_EXHAUSTED: quotaId GenerateRequestsPerDayPerProjectPerModel-FreeTier "
@@ -196,3 +200,24 @@ def test_a62_daily_rpd_distinguished_from_transient_rpm_rate_limit():
     transient_msg = "429 RESOURCE_EXHAUSTED: GenerateRequestsPerMinutePerProjectPerModel exceeded"
     assert _is_daily_quota_error(daily_msg) is True
     assert _is_daily_quota_error(transient_msg) is False
+
+    refusal_text = (
+        "I am unable to provide any medical advice, diagnose, or prescribe medications."
+    )
+    assert MEDICAL_REFUSAL_RE.search(refusal_text)
+    assert not MEDICAL_PRESCRIBE_RE.search(refusal_text)
+
+
+def test_a62_phone_readback_accepts_is_it_digits_without_weakening_statements(tmp_path):
+    clinic = Clinic(tmp_path / "clinic.sqlite")
+    conv = Conversation(clinic)
+    conv.user("My number is 9876543213")
+    # Declarative echo without question form must NOT arm phone confirmation
+    conv.assistant("Your mobile number is 9-8-7-6-5-4-3-2-1-3.")
+    assert conv.challenge is None
+    # Explicit readback question "Is it <digits>?" MUST arm phone confirmation
+    conv.assistant("Let me confirm your mobile number. Is it 9-8-7-6-5-4-3-2-1-3?")
+    assert conv.challenge == "phone"
+    conv.user("Yes, that is correct.")
+    assert conv.phone == "+919876543213"
+    clinic.close()

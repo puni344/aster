@@ -384,7 +384,7 @@ class Conversation:
             and re.search(
                 r"\b(?:(?:is|was) (?:that|this|it|your number|number) (?:correct|right)|"
                 r"is number (?:correct|right)|(?:is that (?:correct|right)|please confirm) number|"
-                r"is your (?:(?:indian )?(?:mobile|phone) )?number number|"
+                r"is (?:your (?:(?:indian )?(?:mobile|phone) )?number|that|this|it) number|"
                 r"can you confirm (?:that )?your (?:(?:mobile|phone) )?number is number|"
                 r"number (?:correct|right)|can you confirm(?: (?:that|this|your number))?)$",
                 clean(SEQUENCE.sub(" number ", text)),
