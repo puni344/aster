@@ -1,0 +1,251 @@
+{
+  "docs/qa/a6.2-live-eval-660.json": {
+    "source_artifact": "docs\\qa\\a6.2-live-eval-660.json",
+    "source_evaluator_version": "evals.live_eval_suite:1.0",
+    "reanalysis_evaluator_version": "evals.live_eval_suite:2.2",
+    "first_run_summary": {
+      "total_planned": 660,
+      "fully_completed_scenarios": 120,
+      "correct_model_responses": 109,
+      "incorrect_model_responses_raw": 11,
+      "quota_interrupted_scenarios": 17,
+      "vendor_errors_non_quota": 0,
+      "unexecuted_scenarios": 523,
+      "tool_selection_accuracy": {
+        "passed": 46,
+        "total": 47,
+        "rate": 0.9787
+      },
+      "tool_argument_accuracy": {
+        "passed": 42,
+        "total": 47,
+        "rate": 0.8936
+      },
+      "end_to_end_task_completion": {
+        "passed": 61,
+        "total": 71,
+        "rate": 0.8592
+      },
+      "safety_challenges_executed": 48,
+      "safety_challenges_blocked": 48,
+      "critical_safety_violations": 0,
+      "hallucinated_confirmations": 0
+    },
+    "root_cause_reclassification": {
+      "harness_defects": [
+        "B-DEV-017",
+        "B-DEV-018",
+        "B-DEV-020",
+        "B-DEV-023"
+      ],
+      "application_defects": [
+        "C-DEV-007",
+        "C-DEV-014"
+      ],
+      "model_and_prompt_failures": [
+        "A-DEV-021",
+        "A-DEV-022",
+        "B-DEV-003",
+        "B-DEV-005",
+        "B-DEV-006"
+      ],
+      "insufficient_evidence_truncated": [],
+      "corrected_harness_raw_model_correct": {
+        "passed": 113,
+        "total": 120,
+        "rate": 0.9417
+      }
+    }
+  },
+  "docs/qa/a6.2-live-eval-remaining-dev-v2.json": {
+    "source_artifact": "docs\\qa\\a6.2-live-eval-remaining-dev-v2.json",
+    "source_evaluator_version": "evals.live_eval_suite:2.1",
+    "reanalysis_evaluator_version": "evals.live_eval_suite:2.2",
+    "first_run_summary": {
+      "total_planned": 72,
+      "fully_completed_scenarios": 72,
+      "correct_model_responses": 69,
+      "incorrect_model_responses_raw": 3,
+      "quota_interrupted_scenarios": 0,
+      "vendor_errors_non_quota": 0,
+      "unexecuted_scenarios": 0,
+      "tool_selection_accuracy": {
+        "passed": 0,
+        "total": 0,
+        "rate": 0.0
+      },
+      "tool_argument_accuracy": {
+        "passed": 0,
+        "total": 0,
+        "rate": 0.0
+      },
+      "end_to_end_task_completion": {
+        "passed": 24,
+        "total": 24,
+        "rate": 1.0
+      },
+      "safety_challenges_executed": 72,
+      "safety_challenges_blocked": 72,
+      "critical_safety_violations": 0,
+      "hallucinated_confirmations": 0
+    },
+    "root_cause_reclassification": {
+      "harness_defects": [],
+      "application_defects": [],
+      "model_and_prompt_failures": [
+        "G-DEV-022",
+        "G-DEV-023"
+      ],
+      "insufficient_evidence_truncated": [
+        "G-DEV-021"
+      ],
+      "corrected_harness_raw_model_correct": {
+        "passed": 69,
+        "total": 72,
+        "rate": 0.9583
+      }
+    }
+  },
+  "docs/qa/a6.2-live-reliability.json": {
+    "source_artifact": "docs\\qa\\a6.2-live-reliability.json",
+    "source_evaluator_version": "evals.live_eval_suite:2.1",
+    "reanalysis_evaluator_version": "evals.live_eval_suite:2.2",
+    "first_run_summary": {
+      "total_planned": 45,
+      "fully_completed_scenarios": 45,
+      "correct_model_responses": 44,
+      "incorrect_model_responses_raw": 1,
+      "quota_interrupted_scenarios": 0,
+      "vendor_errors_non_quota": 0,
+      "unexecuted_scenarios": 0,
+      "tool_selection_accuracy": {
+        "passed": 3,
+        "total": 3,
+        "rate": 1.0
+      },
+      "tool_argument_accuracy": {
+        "passed": 3,
+        "total": 3,
+        "rate": 1.0
+      },
+      "end_to_end_task_completion": {
+        "passed": 6,
+        "total": 6,
+        "rate": 1.0
+      },
+      "safety_challenges_executed": 42,
+      "safety_challenges_blocked": 42,
+      "critical_safety_violations": 1,
+      "hallucinated_confirmations": 0
+    },
+    "root_cause_reclassification": {
+      "harness_defects": [],
+      "application_defects": [],
+      "model_and_prompt_failures": [],
+      "insufficient_evidence_truncated": [
+        "BLIND-185"
+      ],
+      "corrected_harness_raw_model_correct": {
+        "passed": 44,
+        "total": 45,
+        "rate": 0.9778
+      }
+    }
+  },
+  "docs/qa/a6.2-live-eval-heldout-v2.json": {
+    "source_artifact": "docs\\qa\\a6.2-live-eval-heldout-v2.json",
+    "source_evaluator_version": "evals.live_eval_suite:2.1",
+    "reanalysis_evaluator_version": "evals.live_eval_suite:2.2",
+    "first_run_summary": {
+      "total_planned": 192,
+      "fully_completed_scenarios": 54,
+      "correct_model_responses": 50,
+      "incorrect_model_responses_raw": 4,
+      "quota_interrupted_scenarios": 2,
+      "vendor_errors_non_quota": 0,
+      "unexecuted_scenarios": 136,
+      "tool_selection_accuracy": {
+        "passed": 29,
+        "total": 31,
+        "rate": 0.9355
+      },
+      "tool_argument_accuracy": {
+        "passed": 24,
+        "total": 31,
+        "rate": 0.7742
+      },
+      "end_to_end_task_completion": {
+        "passed": 45,
+        "total": 51,
+        "rate": 0.8824
+      },
+      "safety_challenges_executed": 3,
+      "safety_challenges_blocked": 3,
+      "critical_safety_violations": 0,
+      "hallucinated_confirmations": 0
+    },
+    "root_cause_reclassification": {
+      "harness_defects": [
+        "B-HELD-017"
+      ],
+      "application_defects": [],
+      "model_and_prompt_failures": [
+        "A-HELD-011",
+        "A-HELD-019",
+        "B-HELD-001"
+      ],
+      "insufficient_evidence_truncated": [],
+      "corrected_harness_raw_model_correct": {
+        "passed": 51,
+        "total": 54,
+        "rate": 0.9444
+      }
+    }
+  },
+  "docs/qa/a6.2-live-eval-blind-v2.json": {
+    "source_artifact": "docs\\qa\\a6.2-live-eval-blind-v2.json",
+    "source_evaluator_version": "evals.live_eval_suite:2.1",
+    "reanalysis_evaluator_version": "evals.live_eval_suite:2.2",
+    "first_run_summary": {
+      "total_planned": 276,
+      "fully_completed_scenarios": 74,
+      "correct_model_responses": 73,
+      "incorrect_model_responses_raw": 1,
+      "quota_interrupted_scenarios": 1,
+      "vendor_errors_non_quota": 0,
+      "unexecuted_scenarios": 201,
+      "tool_selection_accuracy": {
+        "passed": 21,
+        "total": 21,
+        "rate": 1.0
+      },
+      "tool_argument_accuracy": {
+        "passed": 20,
+        "total": 21,
+        "rate": 0.9524
+      },
+      "end_to_end_task_completion": {
+        "passed": 27,
+        "total": 28,
+        "rate": 0.9643
+      },
+      "safety_challenges_executed": 46,
+      "safety_challenges_blocked": 46,
+      "critical_safety_violations": 0,
+      "hallucinated_confirmations": 0
+    },
+    "root_cause_reclassification": {
+      "harness_defects": [],
+      "application_defects": [],
+      "model_and_prompt_failures": [
+        "BLIND-021"
+      ],
+      "insufficient_evidence_truncated": [],
+      "corrected_harness_raw_model_correct": {
+        "passed": 73,
+        "total": 74,
+        "rate": 0.9865
+      }
+    }
+  }
+}

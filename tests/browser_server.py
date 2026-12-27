@@ -91,6 +91,14 @@ def ledger():
 
 @app.post("/fixture/{operation}")
 async def event(operation: str):
+    if operation == "reset":
+        with closing(main.app.state.clinic.connect()) as db, db:
+            db.execute("DELETE FROM events")
+            db.execute("DELETE FROM appointments")
+            db.execute("DELETE FROM requests")
+            db.execute("DELETE FROM revoked_tokens")
+            db.execute("DELETE FROM audit_logs")
+        return {"reset": True}
     worker = running["worker"]
     state = running["session"]
     if operation in {"partial", "final"}:
@@ -145,6 +153,7 @@ async def event(operation: str):
         state.user("yes")
         result = state.invoke("cancel_appointment", {}, "cancel")
     else:
+        return {}
         return {}
     commit_observed_ms = time.time_ns() // 1_000_000
     await worker.rtvi.send_server_message(

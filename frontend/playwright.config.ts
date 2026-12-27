@@ -4,19 +4,33 @@ const python =
   process.platform === "win32"
     ? ".venv/Scripts/python.exe"
     : ".venv/bin/python";
+const requested = (process.env.ASTER_BROWSER || "").trim().toLowerCase();
+const engine = requested === "firefox" ? "firefox" : "chromium";
+const channel =
+  engine === "chromium" &&
+  (requested === "msedge" || requested === "chrome" || (!requested && process.platform === "win32"))
+    ? requested || "msedge"
+    : undefined;
+
 export default defineConfig({
   testDir: "./tests",
   workers: 1,
   timeout: 50000,
   use: {
     baseURL: "http://127.0.0.1:8011",
-    channel: process.env.ASTER_BROWSER || "msedge",
-    launchOptions: {
-      args: [
-        "--use-fake-device-for-media-stream",
-        "--autoplay-policy=no-user-gesture-required",
-      ],
-    },
+    browserName: engine,
+    ...(channel ? { channel } : {}),
+    ...(engine === "chromium"
+      ? {
+          launchOptions: {
+            args: [
+              "--use-fake-device-for-media-stream",
+              "--use-fake-ui-for-media-stream",
+              "--autoplay-policy=no-user-gesture-required",
+            ],
+          },
+        }
+      : {}),
   },
   webServer: {
     cwd: path.resolve(".."),

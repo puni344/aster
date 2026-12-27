@@ -1,81 +1,72 @@
-# Aster · Voice Reception
+# Aster · Resilient Voice & Clinic Appointment System
 
-A local fictional clinic desk with a browser voice companion. Six doctors share a SQLite schedule. Receptionists can see a booking or cancellation arrive in another open tab. The voice worker uses ElevenLabs Scribe Realtime, configurable Google Gemini Flash function calling, and ElevenLabs Flash TTS. All three services run on the Python side.
+Aster is a synthetic clinic appointment scheduling and real-time WebRTC voice reception system engineered for PostgreSQL 16 concurrency correctness, role-based access control, fail-closed voice session safety, and reproducible multi-replica deployment.
 
-**Readiness:** the dashboard, database, browser media transport and structured receipts have been exercised. A complete spoken booking through both providers still needs verification. See [testing evidence](docs/testing.md).
+> **Disclaimer:** Aster operates exclusively on fictional doctor rosters and synthetic patient data. It makes no claim of HIPAA compliance, SOC 2 certification, or clinical readiness.
 
-![Aster reception desk](docs/evidence/final-1440.png)
+## Architecture & Engineering Highlights
 
-## Run on Windows
+- **Transactional Scheduling & Dual Persistence:** Supports standalone SQLite (`ASTER_BACKEND=sqlite`) and PostgreSQL 16 (`ASTER_BACKEND=postgres`) with partial unique slot indexing (`held_slot`), atomic reschedule (`FOR UPDATE` row locking + idempotent request receipts), advisory-serialized commit-ordered SSE revisions (`events_assign_watermark()`), and an independent raw-table correctness oracle (`backend/oracle.py`).
+- **Real-Time Voice & Turn Safety:** Pipecat WebRTC pipeline (`ElevenLabs` STT/TTS + `Google Gemini` function calling) with explicit `CallState` lifecycle generations, barge-in `InterruptionFrame` direction filtering, originating inference turn binding, ambiguous timeout reconciliation (`reconcile_request`), and bounded resource registries (`backend/lifecycle.py`, `backend/session.py`, `backend/voice.py`).
+- **5-Role RBAC, Multi-Clinic Isolation & Security (`backend/rbac.py`, `backend/security.py`):**
+  - Enforced HMAC-SHA256 tokens (`Bearer`, `x-caller-token`, or `HttpOnly; SameSite=Lax` cookie `aster_session` with conditional `Secure` flag & double-submit `X-CSRF-Token` CSRF protection) with `clinic_id` isolation (`clinic-default`, `clinic-north`).
+  - Role matrix covering `patient`, `receptionist` (legacy `desk`), `doctor` (read-only assigned view), `clinic_admin`, and `platform_admin`.
+  - Server-side PostgreSQL-shared `jti` token revocation (`revoked_tokens`), atomic PostgreSQL-shared rate limiting (`rate_limits`, `429 Retry-After`), redacted `audit_logs`, and demo onboarding disabled by default when `ASTER_ENV=production`.
+- **Containerization & Observability (`Dockerfile`, `deploy/nginx.conf`, `docker-compose.yml`):** Non-root UID `10001` multi-stage build, `nginx` sticky WebRTC routing + `2s` `proxy_connect_timeout` failover + unbuffered SSE streaming, `/api/health`, fail-closed `/api/ready` (`1.5s` bound), `/api/metrics/prometheus`, `/api/rtc-config`, and structured JSON logs with PII/secret scrubbing.
 
-Prerequisites are 64-bit Python 3.12, Node 24 with npm, a current WebRTC browser and a microphone. Edge was tested. Run from the repository root in PowerShell. This project does not require Docker, a database server or a hosted WebRTC account.
+## Quick Start
+
+### 1. Local Standalone Mode (SQLite)
 
 ```powershell
 py -3.12 -m venv .venv
-.\.venv\Scripts\python -m pip install -r backend/requirements.lock
+.\.venv\Scripts\python -m pip install -r backend/requirements.lock -r tests/requirements-qa.txt
 npm --prefix frontend ci
 npm --prefix frontend run build
-Copy-Item .env.example .env
-```
-
-Skip environment creation and installation if using the prepared workspace. Copy the example only for first-time setup. An alternative when the Python launcher cannot locate 3.12 is `uv venv --python 3.12` followed by `uv pip install -r backend/requirements.lock`. On Linux use the virtual environment executable at `.venv/bin/python`. The supplied Python lock was resolved on Windows.
-
-**Configure locally** in the root `.env` or shell environment. Existing shell variables take precedence.
-
-| Name | Value |
-| --- | --- |
-| ELEVENLABS_API_KEY | ElevenLabs API key with access to realtime speech recognition and text-to-speech. Check the available quota and voice access in your account. |
-| GEMINI_API_KEY | Google AI Studio key with free-tier access to generate content with the selected Gemini model. |
-| ELEVENLABS_VOICE_ID | Optional accessible ElevenLabs voice. The example supplies a default. |
-| GEMINI_MODEL | Defaults to gemini-3.5-flash-lite. A replacement must support text inference with function calling and have available quota. |
-| ASTER_DB | Optional filesystem path for the SQLite database. Defaults to aster.sqlite at the repository root. |
-
-```powershell
 .\.venv\Scripts\python -m uvicorn backend.main:app --host 127.0.0.1 --port 8000 --no-access-log
 ```
 
-Open [the reception desk](http://127.0.0.1:8000). Restart the server after changing keys. The same process serves the production frontend, REST, SSE and WebRTC signaling. For frontend development, keep it running and use `npm --prefix frontend run dev` in another terminal. Vite proxies the API. Use the local address it prints.
+Open `http://127.0.0.1:8000` (local demo mode allows open exploration as well as role onboarding via **Sign in**). For hardened auth testing, set `ASTER_AUTH_MODE=enforced` and `ASTER_CALLER_SECRET`.
 
-## Make a call
+### 2. Multi-Replica Container Stack (Nginx + 2x Aster + PostgreSQL 16)
 
-1. Select **Try call**, allow microphone access and listen for the greeting. If playback is blocked, select **Enable speaker**.
-2. Say a fictional ten-digit Indian mobile number. Listen to every digit and explicitly confirm or correct it.
-3. Ask for a doctor by name or specialty and date. Choose an offered slot. Check the spoken result, structured receipt and visit register.
-4. Ask to cancel in the same conversation. Select the visit if needed. Answer the specific cancellation question. The visit stays in history and its future slot becomes available again.
-5. End or close the call. Starting another call creates a fresh conversation. Other tabs can see committed schedule changes even after the original call closes.
-
-The roster opens on the next day after today's slots elapse. Dates use Asia/Kolkata. Fictional slots are generated on demand for today through the next 30 days. Clinics and visits exist only in your selected SQLite file. The register masks phone numbers. The active transcript can contain the number the caller spoke and readback. Audio and transcripts are not saved by the application.
-
-## Verify
-
-```powershell
-.\.venv\Scripts\python -m pip install -r tests/requirements-qa.txt
-.\.venv\Scripts\python -m pytest -q
-npm --prefix frontend run build
-npm --prefix frontend test
+```bash
+docker compose up -d --build
+# Open http://127.0.0.1:8080
 ```
 
-Browser tests launch an isolated loopback server and temporary database on port 8011. They require Edge or an installed Playwright-compatible Chrome channel selected with `ASTER_BROWSER`. They use a synthetic microphone and a test worker. The normal server always uses the provider pipeline. To exercise Gemini alone with available free quota, explicitly run `.\.venv\Scripts\python -m tests.live_gemini`. This makes a real inference request. Browser screenshots of the running production app can be refreshed with `node frontend/tests/capture.mjs final`.
+## Verification & Reproducible Checks
 
-## Troubleshooting
+```powershell
+# Lint & credential scan
+.\.venv\Scripts\python -m ruff check backend tests
+.\.venv\Scripts\python -m tests.scan_credentials
 
-- **Voice setup required** lists missing keys. The dashboard remains usable without them.
-- **HTTP 429** from Gemini means the request hit a provider limit. Inspect the model and quota in AI Studio. Listing the model does not prove generation quota.
-- **Microphone denied or absent** needs browser site permission and a working OS input device. Use localhost on the same machine. A remote phone accessing an insecure LAN URL may lack microphone access.
-- **Connection failure** can result from local firewall or network restrictions. This localhost configuration has no TURN relay. The phone-sized screenshot uses browser emulation.
-- **Slot unavailable** means availability changed or the selected slot was never offered in this call. Ask for fresh choices.
+# Backend test suite against real PostgreSQL 16 (and standalone SQLite when unset)
+$env:ASTER_PG_TEST_URL = "postgres://aster:aster_local_dev_pw@127.0.0.1:15437/aster"
+.\.venv\Scripts\python -m pytest -v -o faulthandler_timeout=90 tests
 
-## Repository guide
+# Targeted critical mutation suite (24 operators in isolated temp copies)
+.\.venv\Scripts\python -m tests.mutations
 
-- [Runtime, file map and alternatives](docs/architecture.md)
-- [Dependency and provider research](docs/research.md)
-- [Requirements and acceptance evidence](docs/requirements-matrix.md)
-- [Design decisions](docs/design-system.md) and [screenshots](docs/evidence/)
-- [Testing, limitations and readiness](docs/testing.md)
-- [Three-minute demonstration plan](docs/demo-script.md)
-- [Interview study notes](docs/interview.md) and [build log](docs/progress.md)
+# Frontend unit & cross-browser Playwright E2E
+npm --prefix frontend run test:unit
+npm --prefix frontend test
+$env:ASTER_BROWSER="chromium"; npm --prefix frontend test
+```
 
-AI assistance generated the implementation, tests and engineering notes in this session. The candidate confirmed free-tier status and authorized two bounded Gemini probes. Candidate authorship, manual code review and a successful candidate-spoken call require separate evidence. The submission form asks for a pipeline explanation in the candidate's own words.
-See [rescheduling and design QA](docs/reschedule-review.md) for the current incident repair, screenshots, live provider checks and regression evidence.
+- **AI Evaluation Governance:** Deterministic offline suites cover `v1` (`192` dev + `192` heldout) and frozen `v2_blind` (`269/276` passing; `8/8` critical safety/reconciliation metrics `23/23`; all 7 non-critical gaps documented transparently). Authorized live text/tool evaluation against `gemini-3.5-flash-lite` (Google Free Tier `500 RPD`, `$0.00` actual spend) is **partially complete (`PAUSED` at the 500 RPD daily limit)**: `v1/dev` is **192/192 complete** (`109/120` first-run + `69/72` post-fix, `100%` app safety), `reliability3x` is **45/45 complete** (`44/45` / `97.78%`), `v3_probe` (`12+12`) scored **`11/12` (`PROMPT_V3`) vs. `6/12` (`PROMPT_V2`)**, `v1/heldout` completed **50/54** (`2` quota-interrupted, `136` queued), and `v2_blind` completed **73/74** (`1` quota-interrupted, `201` queued). Hosted GitHub Actions (`5/5` jobs: PG16 + mutations, SQLite + coverage, Chromium Playwright, `ruff` + `pip-audit` + credential scan, non-root Docker) and local Edge Playwright (`10/10`) pass; text-only Gemini eval does **not** prove acoustic WebRTC/ElevenLabs voice accuracy.
+- **Verified Benchmarks & Failover (A6.1 Live Compose Stack):** `5,487` k6 HTTP requests (`152.23 req/s`, `0.00%` fail, `p95=313.76 ms`), `40/40` simulated PG16 voice sessions (`34.58 sessions/s`, `p95=393.06 ms`, `p99=463.87 ms` — excludes vendor audio/LLM latency), PG16 outage -> `/api/ready` `503` (`1509.06 ms`) -> `200` (`32.51 ms`), and replica stop/start failover with Nginx `2s` connect timeout.
+- **Live Provider Requirements & Known Limitations:** Real voice calls require `ELEVENLABS_API_KEY` (Scribe Realtime STT + Flash TTS), `GEMINI_API_KEY` (Gemini Flash function calling), a microphone, and TURN/STUN config outside localhost (`webrtc-ice-deployment.md`). Active WebRTC peers live in single-replica memory and require Nginx sticky routing. Container OS base CVE scanning (`trivy`/`docker scout`) requires Docker Hub login or CI Trivy runner.
+- **Complete Verification Register:** See [Aster_Complete_Test_Case_Register.xlsx](Aster_Complete_Test_Case_Register.xlsx) (generated directly from executed test artifacts by `scripts/generate_test_register.py`).
 
-The current release gates, reproducible QA commands and human voice trials are in [the release review](docs/qa/release-verdict.md). With uv on a OneDrive workspace, use `uv pip install --link-mode copy` if Windows rejects hardlinks.
+## Documentation Index
+
+- [A6.2 Authorized Live Gemini Evaluation & Failure Investigation](docs/qa/a6.2-live-gemini-eval-report.md)
+- [A6.1 Final Independent Release Audit & Comparative Benchmarks](docs/qa/a6.1-release-audit.md)
+- [System Architecture, DB ER, Sequence Diagrams, API Reference & Runbook](docs/architecture/production-system-guide.md)
+- [RBAC, Threat Model & Security Controls](docs/security/rbac-and-security.md)
+- [WebRTC ICE / STUN / TURN Deployment Guide](docs/architecture/webrtc-ice-deployment.md)
+- [A4 Reliability & k6 Benchmarks](docs/qa/a4-reliability-and-benchmarks.md)
+- [A3.1 Blind Evaluation Audit & Failure Investigation](docs/qa/a3.1-audit-and-failure-investigation.md)
+- [Testing & Baseline Evidence Archive](docs/testing.md)

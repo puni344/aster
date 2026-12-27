@@ -1,0 +1,99 @@
+{
+  "replicas": {
+    "non_root_uid": 10001,
+    "replicas_seen": [
+      "aster-1",
+      "aster-2"
+    ]
+  },
+  "distributed_security_and_writes": {
+    "csrf_no_header_status": 403,
+    "cookie_csrf_write_ms": 45.63,
+    "booked_ref": "AS-B161D3E9",
+    "cross_clinic_denied_status": 403,
+    "http_concurrent_winners": 1,
+    "http_concurrent_conflicts": 7,
+    "auth_read_40_p50_ms": 21.72,
+    "auth_read_40_p95_ms": 44.06,
+    "cross_replica_revoked_status": 401,
+    "cross_replica_rate_limit_triggered_429": 2
+  },
+  "webrtc_sticky_routing": {
+    "owner_replica": "aster-2",
+    "non_owner_status": 404,
+    "sticky_patch_status": 200
+  },
+  "sse_and_failover": {
+    "sse_first_event_by_replica": {
+      "aster-1": 1,
+      "aster-2": 1
+    },
+    "ready_during_pg_pause": 503,
+    "pg_outage_detection_ms": 1509.06,
+    "pg_recovery_ms": 32.51,
+    "degraded_replica_seen": [
+      "aster-1"
+    ],
+    "replica_reconnection_ms": 2352.84
+  },
+  "backup_restore": {
+    "restore_oracle_ok": true,
+    "restored_confirmed_count": 5
+  },
+  "simulated_voice_pg_benchmark": {
+    "workload": "simulated_voice_sessions_pg16",
+    "sessions": 40,
+    "workers": 8,
+    "handled_cleanly": 40,
+    "sessions_per_sec": 34.58,
+    "p50_ms": 194.09,
+    "p95_ms": 393.06,
+    "p99_ms": 463.87
+  },
+  "container_stats": [
+    {
+      "BlockIO": "0B / 12.3kB",
+      "CPUPerc": "0.00%",
+      "Container": "95143de2afcee352ce72eb14b7b29d149c4d53066986f36a6bef91d6984b9643",
+      "ID": "95143de2afce",
+      "MemPerc": "9.09%",
+      "MemUsage": "11.63MiB / 128MiB",
+      "Name": "aster-nginx-1",
+      "NetIO": "290kB / 310kB",
+      "PIDs": "13"
+    },
+    {
+      "BlockIO": "0B / 0B",
+      "CPUPerc": "0.39%",
+      "Container": "c331c311f4024acb831f5e7d4c1e833c964e8f714acf9ec5eb8ad37dd98f93ad",
+      "ID": "c331c311f402",
+      "MemPerc": "6.26%",
+      "MemUsage": "48.07MiB / 768MiB",
+      "Name": "aster-aster-1-1",
+      "NetIO": "445kB / 443kB",
+      "PIDs": "9"
+    },
+    {
+      "BlockIO": "0B / 0B",
+      "CPUPerc": "0.31%",
+      "Container": "c4d7c302f02b48b59232f8222ff57b5f8ed70b6c439291ea43fdae80c27bd575",
+      "ID": "c4d7c302f02b",
+      "MemPerc": "6.17%",
+      "MemUsage": "47.38MiB / 768MiB",
+      "Name": "aster-aster-2-1",
+      "NetIO": "8.38kB / 7.8kB",
+      "PIDs": "6"
+    },
+    {
+      "BlockIO": "62.8MB / 81.9MB",
+      "CPUPerc": "0.03%",
+      "Container": "452feacefb324a66dd9d9241a3e19f878dba458b72ed543129f9cc67bcb3c5d0",
+      "ID": "452feacefb32",
+      "MemPerc": "17.45%",
+      "MemUsage": "89.36MiB / 512MiB",
+      "Name": "aster-postgres-1",
+      "NetIO": "948kB / 1.3MB",
+      "PIDs": "11"
+    }
+  ]
+}

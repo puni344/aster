@@ -5,8 +5,60 @@ export interface Visit {
   status: "Confirmed" | "Cancelled";
   phone: string;
   start: string;
+  slot_id?: string;
+  clinic_id?: string;
+  doctor_id?: string;
   name: string;
   specialty: string;
+}
+
+export interface ClinicInfo {
+  id: string;
+  name: string;
+  timezone: string;
+}
+
+export interface PrincipalInfo {
+  authenticated: boolean;
+  auth_mode?: string;
+  subject?: string;
+  display_name?: string;
+  role: string;
+  canonical_role?: string;
+  permissions: string[];
+  clinic_id: string;
+  doctor_id?: string | null;
+  phones?: string[];
+  jti?: string;
+}
+
+export interface AuditEntry {
+  id: number;
+  created: string;
+  clinic_id: string;
+  actor_subject: string;
+  actor_role: string;
+  action: string;
+  resource_ref: string | null;
+  outcome: string;
+  detail: string;
+}
+
+export interface RbacMatrix {
+  roles: string[];
+  aliases: Record<string, string>;
+  permissions: Record<string, string[]>;
+  isolation: Record<string, string>;
+}
+
+export function csrfHeaders(): Record<string, string> {
+  if (typeof document === "undefined") return {};
+  const match = document.cookie
+    .split("; ")
+    .find((row) => row.startsWith("aster_csrf="));
+  if (!match) return {};
+  const token = decodeURIComponent(match.split("=").slice(1).join("="));
+  return token ? { "X-CSRF-Token": token } : {};
 }
 
 export function acceptReceipt(seen: Map<string, number>, receipt: Pick<Visit, "reference" | "revision">) {
@@ -37,6 +89,7 @@ export interface Doctor {
 export interface Snapshot {
   date: string;
   today: string;
+  clinic_id?: string;
   revision: number;
   missing: string[];
   appointments: Visit[];

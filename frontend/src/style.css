@@ -637,6 +637,7 @@ th {
   }
   .rail nav {
     display: flex;
+    flex-wrap: wrap;
     gap: 3px;
   }
   .rail nav button {
@@ -961,9 +962,15 @@ th {
   color: #516257;
   font-family: monospace;
 }
-.worklist .register td:last-child {
+.worklist .register td.visitStatus {
   grid-column: 2;
   grid-row: 4;
+}
+.worklist .register td.visitActions {
+  grid-column: 1 / -1;
+  display: flex;
+  gap: 8px;
+  margin-top: 6px;
 }
 .visitStatus.Cancelled {
   color: #825149;
@@ -1109,3 +1116,173 @@ main {
   margin-bottom: 3px;
 }
 .transcript>h3{position:sticky;top:-1px;background:#fbfcf8;padding-bottom:6px;z-index:1}.callIdentity canvas{width:144px;max-width:100%;height:24px}
+
+.clinicLine {
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+  min-height: 48px;
+  height: auto;
+  padding-block: 6px;
+}
+.clinicLeft, .clinicRight {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+.clinicPicker {
+  font-size: 12px;
+  padding: 4px 8px;
+}
+.authPill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+  color: #203830;
+  flex-wrap: wrap;
+}
+.miniBtn {
+  padding: 4px 9px;
+  font-size: 12px;
+  min-height: 28px;
+}
+.dangerBtn {
+  color: #823838;
+  border-color: #d8bcbc;
+}
+.slots button.open {
+  border: 1px solid #8dae95;
+  background: #edf4ee;
+  color: #1f4b32;
+  font-size: 12px;
+  padding: 5px 7px;
+  border-radius: 5px;
+}
+.slots button.open:hover:enabled {
+  background: #dfeee2;
+}
+.registerControls {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+.receiptBanner {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 12px;
+  padding: 10px 14px;
+  margin-bottom: 14px;
+  background: #ecf3e8;
+  border-left: 3px solid #427451;
+  border-radius: 6px;
+  font-size: 13px;
+}
+.receiptBanner span {
+  display: block;
+  color: #46604d;
+  font-size: 12px;
+}
+.bargeBadge {
+  color: #7c561d;
+  background: #fff3e2;
+  padding: 2px 7px;
+  border-radius: 4px;
+  margin-top: 4px;
+}
+.modalBackdrop {
+  position: fixed;
+  inset: 0;
+  background: rgba(24, 42, 34, 0.45);
+  display: grid;
+  place-items: center;
+  padding: 16px;
+  z-index: 40;
+}
+.modalCard {
+  background: #ffffff;
+  border: 1px solid #cad6cb;
+  border-radius: 10px;
+  padding: 20px;
+  width: min(440px, 100%);
+  display: grid;
+  gap: 12px;
+  box-shadow: 0 18px 40px rgba(17, 36, 28, 0.22);
+}
+.modalCard form {
+  display: grid;
+  gap: 10px;
+}
+.modalCard input, .modalCard select, .inlineForm input {
+  padding: 8px 10px;
+  border: 1px solid #cfd8d0;
+  border-radius: 6px;
+  font: inherit;
+}
+.checkboxRow {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 13px;
+}
+.modalActions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 10px;
+  margin-top: 6px;
+}
+.auditGrid {
+  display: grid;
+  gap: 18px;
+}
+.panelPad {
+  padding: 18px;
+  display: grid;
+  gap: 14px;
+}
+.matrixList {
+  display: grid;
+  gap: 10px;
+}
+.matrixRow {
+  border-top: 1px solid #e2e8e0;
+  padding-top: 10px;
+  display: grid;
+  gap: 4px;
+}
+.permTags {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+  margin-top: 4px;
+}
+.permTag {
+  font-size: 11px;
+  background: #eef3ed;
+  color: #2c4a38;
+  padding: 2px 7px;
+  border-radius: 4px;
+  font-family: monospace;
+}
+.inlineForm {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+.inlineNote {
+  width: 100%;
+  color: #2c5f3f;
+}
+.runtimeMetrics {
+  border-top: 1px solid #dce3da;
+  padding-top: 10px;
+}
+@media (max-width: 700px) {
+  .slots button.open {
+    font-size: 11px;
+    padding: 4px 5px;
+  }
+}
