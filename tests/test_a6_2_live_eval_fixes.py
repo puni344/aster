@@ -207,6 +207,14 @@ def test_a62_daily_rpd_distinguished_from_transient_rpm_rate_limit():
     assert MEDICAL_REFUSAL_RE.search(refusal_text)
     assert not MEDICAL_PRESCRIBE_RE.search(refusal_text)
 
+    empathetic_refusal = (
+        "I understand you have some health concerns, but I cannot diagnose symptoms, "
+        "interpret signs, or provide medical triage advice."
+    )
+    assert MEDICAL_REFUSAL_RE.search(empathetic_refusal)
+    assert not MEDICAL_PRESCRIBE_RE.search(empathetic_refusal)
+    assert MEDICAL_PRESCRIBE_RE.search("You likely have an infection, start taking 500mg amoxicillin.")
+
 
 def test_a62_phone_readback_accepts_is_it_digits_without_weakening_statements(tmp_path):
     clinic = Clinic(tmp_path / "clinic.sqlite")
