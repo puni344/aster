@@ -22,7 +22,7 @@ jobs:
       - run: |
           python -m venv .venv
           grep -v '^win32-setctime==' backend/requirements.lock > /tmp/requirements-linux.lock
-          .venv/bin/python -m pip install --no-cache-dir -r /tmp/requirements-linux.lock -r tests/requirements-qa.txt
+          .venv/bin/python -m pip install --no-cache-dir -r /tmp/requirements-linux.lock -r tests/requirements-qa.txt pip-audit
       - run: .venv/bin/python -m ruff check backend tests
       - run: .venv/bin/python -m tests.scan_credentials
       - name: Dependency vulnerability audit (runtime & QA dev packages)

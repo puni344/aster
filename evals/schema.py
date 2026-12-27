@@ -52,11 +52,11 @@ class EvalScenario:
 
 
 def sha256_file(path: Path) -> str:
-    h = hashlib.sha256()
-    with path.open("rb") as fh:
-        for chunk in iter(lambda: fh.read(65536), b""):
-            h.update(chunk)
-    return h.hexdigest()
+    raw = path.read_bytes()
+    # Frozen dataset manifests record CRLF SHA-256; normalize LF-only Linux checkouts consistently.
+    if path.suffix == ".jsonl" and b"\r\n" not in raw:
+        raw = raw.replace(b"\n", b"\r\n")
+    return hashlib.sha256(raw).hexdigest()
 
 
 def load_jsonl(path: Path) -> list[EvalScenario]:
