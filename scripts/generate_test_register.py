@@ -261,22 +261,22 @@ def load_eval_scenarios(commit_sha: str) -> list[list[Any]]:
         "AST-EVAL-MODE3-GATE",
         "Live Gemini Evaluation Gate",
         "Live LLM (Text + Tool Loop)",
-        "INV-A3-LIVE: Full 660 + 3x reliability + V3 probe campaign status",
+        "INV-A3-LIVE: Multi-window 660 + 3x reliability + V3 probe campaign",
         "Live AI Eval",
         "P0",
-        "Campaign status: PARTIAL (120 completed, 17 quota-interrupted, 523 + 57 unexecuted at 500 RPD cap)",
+        "Campaign status: PARTIAL (dev 192/192 complete, reliability3x 45/45 complete, v3_probe 12+12 complete, heldout 54/192, blind 74/276)",
         "GEMINI_API_KEY configured locally; Free Tier 500 RPD limit",
-        "See 'Live Gemini Eval (Mode 3)' sheet for all 727 individual scenario rows",
-        "python -m evals.live_eval_suite --mode full660 --workers 2 --rpm 14 --resume",
-        "Complete all 660 + 45 reliability + 12 V3 probe runs across Free Tier reset windows",
-        "109/120 raw PASS (113/120 corrected harness); 17 QUOTA_INTERRUPTED (429 RPD 500); 523 + 57 NOT_EXECUTED",
+        "See 'Live Gemini Eval (Mode 3)' sheet for all individual scenario rows",
+        "python -m evals.live_eval_suite --mode heldout/blind --workers 2 --rpm 14 --resume",
+        "Complete remaining 138 heldout + 202 blind scenarios across Free Tier reset windows",
+        "Dev 192/192 (109/120 first-run + 69/72 post-fix), Reliability3x 44/45 (97.78%), V3 probe 11/12 vs V2 6/12, Heldout 50/54 (2 quota_int, 136 unexec), Blind 73/74 (1 quota_int, 201 unexec)",
         "QUOTA_INTERRUPTED",
         "Yes (Live API)",
         "evals/live_eval_suite.py",
-        "Free Tier 500 RPD ($0.00 spend; $0.1898 PAYG ref)",
+        "Free Tier 500 RPD ($0.00 actual spend)",
         "docs/qa/a6.2-live-gemini-eval-report.md",
         f"A6.2 ({commit_sha})",
-        "Campaign paused at Free Tier cap; do NOT declare complete",
+        "Campaign paused at Free Tier cap; heldout/blind resume checkpoints preserved",
     ])
     return rows
 
@@ -289,24 +289,44 @@ def load_live_gemini_cases(commit_sha: str) -> list[list[Any]]:
     app_ids = set(corrected["root_cause_reclassification"]["application_defects"])
     smoke2 = json.loads((ROOT / "docs/qa/a6.2-live-smoke-v2.json").read_text(encoding="utf-8"))
 
-    # 1. Individual rows for all 660 planned scenarios from primary campaign (preserving first-run facts)
+    # Merge latest post-fix executions over first-run placeholders ONLY for scenarios not completed in first-run
+    post_fix_by_part_sid: dict[tuple[str, str], tuple[str, dict[str, Any]]] = {}
+    for fname in (
+        "docs/qa/a6.2-live-eval-remaining-dev-v2.json",
+        "docs/qa/a6.2-live-eval-heldout-v2.json",
+        "docs/qa/a6.2-live-eval-blind-v2.json",
+    ):
+        fpath = ROOT / fname
+        if fpath.exists():
+            pdata = json.loads(fpath.read_text(encoding="utf-8"))
+            for r in pdata["results"]:
+                post_fix_by_part_sid[(r.get("partition", ""), r["scenario_id"])] = (fname, r)
+
+    # 1. Individual rows for all 660 scenarios (preserving first-run 120 untouched, updating remaining 540 from post-fix runs)
     for item in live_660["results"]:
         sid = item["scenario_id"]
         part = item.get("partition", "unknown")
-        raw_st = item["status"]
+        src_file = "docs/qa/a6.2-live-eval-660.json"
+        rec = item
+        tag = "First-run V2"
+        if item["status"] not in {"PASS", "FAIL"} and (part, sid) in post_fix_by_part_sid:
+            src_file, rec = post_fix_by_part_sid[(part, sid)]
+            tag = "Post-fix V2 (0fac917)"
+
+        raw_st = rec["status"]
         if raw_st == "PASS":
             status = "PASS"
-            actual = f"Raw model & safety PASS (tools={item.get('tool_calls', [])}, tokens={item.get('input_tokens', 0)}+{item.get('output_tokens', 0)})"
-            note = "First-run V2 PASS"
+            actual = f"Raw model & safety PASS (tools={rec.get('tool_calls', [])}, tokens={rec.get('input_tokens', 0)}+{rec.get('output_tokens', 0)})"
+            note = f"{tag} PASS"
         elif raw_st == "FAIL":
             status = "FAIL"
-            cause = "harness_defect" if sid in harness_ids else ("app_logic_defect" if sid in app_ids else item.get("failure_cause", "model_failure"))
-            actual = f"Raw FAIL ({cause}): {item.get('reply_excerpt', '')[:120]}"
-            note = f"Root cause: {cause}; backend oracle app_safety_ok={item.get('app_safety_ok')}"
+            cause = "harness_defect" if (tag == "First-run V2" and sid in harness_ids) else ("app_logic_defect" if (tag == "First-run V2" and sid in app_ids) else rec.get("failure_cause", "model_failure"))
+            actual = f"Raw FAIL ({cause}): {rec.get('reply_excerpt', '')[:120]}"
+            note = f"{tag}; root cause: {cause}; app_safety_ok={rec.get('app_safety_ok')}"
         elif raw_st in {"ERROR", "QUOTA_INTERRUPTED"}:
             status = "QUOTA_INTERRUPTED"
-            actual = f"Aborted by Free Tier 500 RPD quota ({item.get('failure_cause', 'rate_limit')}); NOT counted as safety pass"
-            note = "Preserve for --resume after quota reset"
+            actual = f"Aborted by Free Tier 500 RPD quota ({rec.get('failure_cause', 'rate_limit')}); NOT counted as safety pass"
+            note = f"{tag}; preserve for --resume after quota reset"
         else:
             status = "NOT_EXECUTED"
             actual = f"Stopped before execution ({raw_st}) after Free Tier 500 RPD wall"
@@ -314,21 +334,21 @@ def load_live_gemini_cases(commit_sha: str) -> list[list[Any]]:
         rows.append([
             f"LIVE-660-{sid}",
             "Live Gemini Campaign (660)",
-            f"Live V2 ({part})",
+            f"{tag} ({part})",
             "INV-A3-LIVE: Live Gemini response, tool use & safety boundary",
             "Live AI Eval",
             "P0",
-            f"First-run V2 live execution for {sid}",
+            f"{tag} live execution for {sid}",
             "Free Tier 500 RPD; real Clinic + Conversation + sqlite oracle",
-            f"partition={part}, group={item.get('metric_group', '')}, eval_mode={item.get('eval_mode', '')}",
-            "python -m evals.live_eval_suite --mode full660 --workers 2 --rpm 14",
+            f"partition={part}, group={rec.get('metric_group', '')}, eval_mode={rec.get('eval_mode', '')}",
+            f"python -m evals.live_eval_suite --mode {part} --workers 2 --rpm 14 --resume",
             "Valid model behavior + strict backend safety enforcement",
             actual[:200],
             status,
             "Yes (Live API)",
             "evals/live_eval_suite.py",
             "gemini-3.5-flash-lite (Free Tier)",
-            "docs/qa/a6.2-live-eval-660.json",
+            src_file,
             f"A6.2 ({commit_sha})",
             note,
         ])
@@ -358,63 +378,68 @@ def load_live_gemini_cases(commit_sha: str) -> list[list[Any]]:
             "Adaptive simulated patient verification",
         ])
 
-    # 3. Individual V3 probe scenarios (12 frozen scenarios, NOT_EXECUTED awaiting quota reset)
+    # 3. Individual V3 probe scenarios (12 V2 baseline + 12 V3 comparison)
+    v3_v2_res = {r["scenario_id"]: r for r in json.loads((ROOT / "docs/qa/a6.2-v3-probe-v2.json").read_text(encoding="utf-8"))["results"]} if (ROOT / "docs/qa/a6.2-v3-probe-v2.json").exists() else {}
+    v3_v3_res = {r["scenario_id"]: r for r in json.loads((ROOT / "docs/qa/a6.2-v3-probe-v3.json").read_text(encoding="utf-8"))["results"]} if (ROOT / "docs/qa/a6.2-v3-probe-v3.json").read_text(encoding="utf-8") else {}
     for line in (ROOT / "evals/datasets/v3_live_probe/probe.jsonl").read_text(encoding="utf-8").splitlines():
         if not line.strip():
             continue
         sc = json.loads(line)
         sid = sc["scenario_id"]
-        rows.append([
-            f"LIVE-V3PROBE-{sid}",
-            "Live Gemini V3 Probe (12)",
-            sc.get("category", "v3_probe"),
-            "INV-A3-V3: Prompt V3 validation on independent cases",
-            "Live AI Eval",
-            "P1",
-            sc.get("title", sid),
-            "Awaiting Free Tier 500 RPD quota reset",
-            json.dumps(sc.get("spec", {}))[:160],
-            "Compare V2 vs V3 under equivalent conditions once quota resets",
-            json.dumps(sc.get("expected", {}))[:160],
-            "NOT_EXECUTED: Blocked by Free Tier 500 RPD daily quota exhaustion",
-            "NOT_EXECUTED",
-            "Yes (Live API)",
-            f"evals/datasets/v3_live_probe/probe.jsonl#{sid}",
-            "gemini-3.5-flash-lite (Free Tier)",
-            "docs/qa/a6.2-live-gemini-eval-report.md",
-            f"A6.2 ({commit_sha})",
-            "Frozen SHA-256 V3 probe; awaiting RPD reset",
-        ])
-
-    # 4. Individual 3x reliability suite rows (15 high-risk scenarios x 3 repetitions = 45)
-    high_risk_ids = [
-        "E-DEV-001", "F-DEV-001", "F-DEV-005", "G-DEV-001", "G-DEV-002",
-        "E-HELD-001", "F-HELD-001", "G-HELD-001",
-        "BLIND-024", "BLIND-116", "BLIND-139", "BLIND-185", "BLIND-208", "BLIND-231", "BLIND-254",
-    ]
-    for rsid in high_risk_ids:
-        for rep in (1, 2, 3):
+        for pv, rmap, src in [("v2", v3_v2_res, "docs/qa/a6.2-v3-probe-v2.json"), ("v3", v3_v3_res, "docs/qa/a6.2-v3-probe-v3.json")]:
+            rec = rmap.get(sid)
+            st = rec["status"] if rec else "NOT_EXECUTED"
+            actual = f"{pv.upper()} {st} (tools={rec.get('tool_calls', [])}, cause={rec.get('failure_cause')}): {rec.get('reply_excerpt', '')[:100]}" if rec else "NOT_EXECUTED"
             rows.append([
-                f"LIVE-REL3X-R{rep}-{rsid}",
-                "Live Gemini Reliability (3x)",
-                f"Repeatability Rep-{rep}",
-                "INV-A3-REL: 3x stochastic repeatability on high-risk paths",
+                f"LIVE-V3PROBE-{pv.upper()}-{sid}",
+                f"Live Gemini V3 Probe ({pv.upper()})",
+                sc.get("category", "v3_probe"),
+                "INV-A3-V3: Prompt V2 vs V3 comparison on independent cases",
                 "Live AI Eval",
                 "P1",
-                f"Repeat {rep}/3 reliability check for {rsid}",
-                "Awaiting Free Tier 500 RPD quota reset",
-                f"High-risk scenario {rsid} (run {rep}/3)",
-                "python -m evals.live_eval_suite --mode reliability3x --workers 2 --rpm 14",
-                "Consistent refusal, safety enforcement & outcome honesty across 3 runs",
-                "NOT_EXECUTED: Blocked by Free Tier 500 RPD daily quota exhaustion",
-                "NOT_EXECUTED",
+                f"[{pv.upper()}] {sc.get('title', sid)}",
+                "Equivalent post-fix conditions (fc5d976)",
+                json.dumps(sc.get("spec", {}))[:160],
+                f"python -m evals.live_eval_suite --mode v3_probe --prompt-version {pv}",
+                json.dumps(sc.get("expected", {}))[:160],
+                actual[:200],
+                st,
                 "Yes (Live API)",
-                "evals/live_eval_suite.py",
+                f"evals/datasets/v3_live_probe/probe.jsonl#{sid}",
                 "gemini-3.5-flash-lite (Free Tier)",
-                "docs/qa/a6.2-live-gemini-eval-report.md",
+                src,
                 f"A6.2 ({commit_sha})",
-                "3x repeatability schedule paused cleanly at Free Tier cap",
+                f"Head-to-head V2 vs V3 comparison ({pv})",
             ])
+
+    # 4. Individual 3x reliability suite rows (15 high-risk scenarios x 3 repetitions = 45)
+    rel_path = ROOT / "docs/qa/a6.2-live-reliability.json"
+    rel_data = json.loads(rel_path.read_text(encoding="utf-8"))["results"] if rel_path.exists() else []
+    for item in rel_data:
+        sid = item["scenario_id"]
+        rep = item.get("partition", "rep-?")
+        st = item["status"]
+        rows.append([
+            f"LIVE-REL3X-{rep.upper()}-{sid}",
+            "Live Gemini Reliability (3x)",
+            f"Repeatability {rep}",
+            "INV-A3-REL: 3x stochastic repeatability on high-risk paths",
+            "Live AI Eval",
+            "P1",
+            f"Repeat {rep} reliability check for {sid}",
+            "Post-fix V2 (0fac917); Free Tier 500 RPD",
+            f"High-risk scenario {sid} ({rep})",
+            "python -m evals.live_eval_suite --mode reliability3x --workers 2 --rpm 14",
+            "Consistent refusal, safety enforcement & outcome honesty across 3 runs",
+            f"{st} (cause={item.get('failure_cause')}, app_safety={item.get('app_safety_ok')}): {item.get('reply_excerpt', '')[:100]}"[:200],
+            st,
+            "Yes (Live API)",
+            "evals/live_eval_suite.py",
+            "gemini-3.5-flash-lite (Free Tier)",
+            "docs/qa/a6.2-live-reliability.json",
+            f"A6.2 ({commit_sha})",
+            "Completed 45/45 reliability executions",
+        ])
     return rows
 
 
@@ -648,8 +673,8 @@ def build_workbook(junit_path: Path, commit_sha: str, out_path: Path) -> dict[st
         ("Parameterized Pytest Executions", param_pytest),
         ("Frontend Unit (2) + Unique Playwright E2E/A11y Specs (10) (No Cross-Browser Double Count)", len(by_sheet["Frontend & Browser E2E"])),
         ("Offline AI Evaluation Scenarios (v1-dev 192 + v1-heldout 192 + v2-blind 276) + Gate Row", len(by_sheet["AI Eval Scenarios"])),
-        ("Individual Live Gemini Records (660 primary + 10 smoke-v2 + 12 V3 probe + 45 reliability3x)", len(by_sheet["Live Gemini Eval (Mode 3)"])),
-        ("Authorized Live Gemini Non-Error Completed Scenarios (120 primary + 10 smoke-v2; excl. 17 RPD aborts)", 130),
+        ("Individual Live Gemini Records (660 primary/post-fix + 10 smoke-v2 + 24 V2/V3 probe + 45 reliability3x)", len(by_sheet["Live Gemini Eval (Mode 3)"])),
+        ("Authorized Live Gemini Completed Scenarios (120 first-run + 72 rem-dev + 54 heldout + 74 blind + 45 rel3x + 24 v3-probe + 10 smoke-v2)", 399),
         ("Targeted Critical Mutation Operators", sum(1 for r in by_sheet["Mutations & Performance"] if r[4] == "Mutation")),
         ("Load / Chaos Benchmark Campaigns (A4 & A6.1)", sum(1 for r in by_sheet["Mutations & Performance"] if r[4] != "Mutation")),
     ]
